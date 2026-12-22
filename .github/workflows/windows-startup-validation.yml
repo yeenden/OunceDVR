@@ -1,0 +1,144 @@
+name: Windows exact artifact startup validation
+
+on:
+  push:
+    branches: [windows-startup-validation]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  startup:
+    name: Launch exact Windows client in fresh VM
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download previously reviewed artifact (no rebuild)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'OunceDVR artifact'
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          gh run download 51078785143 --repo "$env:GITHUB_REPOSITORY" --name windows-x64-hardware-validation --dir "$dest"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the exact approved artifact.' }
+          $zip = Join-Path $dest 'stream_client-windows-x64.zip'
+          $expected = '9D65110248F45673A50A2CCDAA7737E95D5045F365DFD7F91B22CF90FC5785D3'
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          Write-Host "Client ZIP SHA-256: $actual"
+          if ($actual -ne $expected) { throw 'Client ZIP hash does not match the reviewed candidate.' }
+          $dist = Join-Path $env:RUNNER_TEMP 'OunceDVR Startup Test'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dist
+          $commit = (Get-Content -LiteralPath (Join-Path $dist 'source-commit.txt') -Raw).Trim()
+          if ($commit -ne 'a3214046a0f92989a1c188a0376dd1553232edfe') { throw 'Incorrect source revision.' }
+          $exe = Join-Path $dist 'OunceDVR.exe'
+          $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          Write-Host "Executable SHA-256: $exeHash"
+          if ($exeHash -ne '2163DC0076F7673EB5ABC7AC174C5480A6E8E57942F02053D775D1434058194B') { throw 'Incorrect executable.' }
+          if (!(Test-Path -LiteralPath (Join-Path $dist 'SDL3.dll') -PathType Leaf)) { throw 'SDL3.dll missing.' }
+          $manifest = @(Import-Csv -LiteralPath (Join-Path $dist 'dll-provenance.tsv') -Delimiter "`t")
+          $dlls = @(Get-ChildItem -LiteralPath $dist -Filter '*.dll' -File)
+          if ($manifest.Count -ne 86 -or $dlls.Count -ne 86) { throw 'Unexpected DLL count.' }
+          foreach ($entry in $manifest) {
+            if ($entry.file -ne [IO.Path]::GetFileName($entry.file)) { throw 'Invalid DLL manifest path.' }
+            $hash = (Get-FileHash -LiteralPath (Join-Path $dist $entry.file) -Algorithm SHA256).Hash
+            if ($hash -ne $entry.sha256) { throw "DLL mismatch: $($entry.file)" }
+          }
+          'Verified exact ZIP, source revision, executable and 86 DLLs.'
+
+      - name: Isolate application network access
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'OunceDVR Startup Test\OunceDVR.exe'
+          Get-NetFirewallProfile | Select-Object Name, Enabled | Format-Table -AutoSize
+          # Apply restrictions only to this executable. No console, user data, or repository checkout.
+          New-NetFirewallRule -DisplayName 'OunceDVR startup outbound block' -Direction Outbound -Action Block -Program $exe -Profile Any | Out-Null
+          New-NetFirewallRule -DisplayName 'OunceDVR startup inbound block' -Direction Inbound -Action Block -Program $exe -Profile Any | Out-Null
+          Get-NetFirewallRule -DisplayName 'OunceDVR startup * block' | Select-Object DisplayName, Enabled, Direction, Action | Format-Table -AutoSize
+
+      - name: Start the actual GUI and close it normally
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:RUNNER_TEMP 'OunceDVR Startup Test'
+          $exe = Join-Path $dist 'OunceDVR.exe'
+          # Do not let pre-installed toolchains or test-only SDL drivers mask missing runtime dependencies.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          foreach ($name in @('SDL_VIDEODRIVER','SDL_AUDIODRIVER','SDL_RENDER_DRIVER','GH_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','ACTIONS_ID_TOKEN_REQUEST_TOKEN')) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+          }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class StartupWindow {
+              [StructLayout(LayoutKind.Sequential)]
+              public struct RECT { public int Left, Top, Right, Bottom; }
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+          }
+          '@
+          $stdout = Join-Path $env:RUNNER_TEMP 'startup-stdout.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'startup-stderr.txt'
+          $p = $null
+          $started = Get-Date
+          try {
+            $p = Start-Process -FilePath $exe -WorkingDirectory $dist -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            Write-Host "Started PID $($p.Id), session $($p.SessionId)"
+            $deadline = (Get-Date).AddSeconds(25)
+            $window = [IntPtr]::Zero
+            do {
+              Start-Sleep -Milliseconds 500
+              $p.Refresh()
+              if ($p.HasExited) { throw "Client exited during startup: $($p.ExitCode)" }
+              if ($p.MainWindowHandle -ne [IntPtr]::Zero -and [StartupWindow]::IsWindowVisible($p.MainWindowHandle)) {
+                $rect = [StartupWindow+RECT]::new()
+                if ([StartupWindow]::GetWindowRect($p.MainWindowHandle, [ref]$rect)) {
+                  $width = $rect.Right - $rect.Left
+                  $height = $rect.Bottom - $rect.Top
+                  Write-Host "Window title='$($p.MainWindowTitle)', size=$width x $height"
+                  if ($p.MainWindowTitle -eq 'OunceDVR' -and $width -ge 500 -and $height -ge 350) {
+                    $window = $p.MainWindowHandle
+                    break
+                  }
+                }
+              }
+            } while ((Get-Date) -lt $deadline)
+            if ($window -eq [IntPtr]::Zero) { throw 'No visible full-size OunceDVR UI appeared before timeout.' }
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 1
+              $p.Refresh()
+              if ($p.HasExited) { throw "Client exited while idle: $($p.ExitCode)" }
+              if (!$p.Responding) { throw 'Client window stopped responding.' }
+              if ($p.MainWindowHandle -eq [IntPtr]::Zero -or ![StartupWindow]::IsWindowVisible($p.MainWindowHandle)) { throw 'Client UI disappeared while idle.' }
+            }
+            Write-Host 'PASS: actual visible OunceDVR window stayed responsive for 30 seconds without hardware.'
+            if (!$p.CloseMainWindow()) { throw 'Could not request normal window close.' }
+            if (!$p.WaitForExit(10000)) { throw 'Client failed to shut down within 10 seconds.' }
+            $p.WaitForExit()
+            Write-Host "Actual GUI process exit code: $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { throw "Nonzero GUI exit code: $($p.ExitCode)" }
+            'PASS: clean shutdown of actual packaged GUI (no console connected).'
+          } finally {
+            if ($null -ne $p -and !$p.HasExited) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              Write-Host 'Stopped test process after failure or timeout.'
+            }
+            foreach ($log in @($stdout, $stderr)) {
+              if (Test-Path -LiteralPath $log) {
+                Write-Host "--- $([IO.Path]::GetFileName($log)) ---"
+                Get-Content -LiteralPath $log -Tail 80
+              }
+            }
+            try {
+              Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$started; Id=1000,1001,1002} -ErrorAction Stop |
+                Where-Object { $_.Message -match 'OunceDVR\.exe' } |
+                Select-Object -First 5 TimeCreated, Id, Message | Format-List
+            } catch {
+              Write-Host 'No matching application error event was retrieved.'
+            }
+          }
