@@ -1,0 +1,100 @@
+name: Phase 1 HOME USB safety candidate
+
+on:
+  push:
+    branches: [hardware-home-safety]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-phase1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SDK_COMMIT: 707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b
+      STOCK_COMMIT: 605b6ba6066fb38fa6f451a872113ab4632a59fc
+    steps:
+      - name: Checkout phase 1 sources (no patched loader submodules)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Run storage guard tests and static checks
+        run: |
+          set -euo pipefail
+          python3 tests/check_phase1_safety.py
+          cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-pie -no-pie tests/test_phase1_service_guard.c -o "$RUNNER_TEMP/test-phase1"
+          ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/test-phase1"
+
+      - name: Fetch verified SDK and stock kaiHEN revision
+        run: |
+          set -euo pipefail
+          git clone https://github.com/ouncebrew/ounce-devkit.git "$RUNNER_TEMP/ounce-devkit"
+          git -C "$RUNNER_TEMP/ounce-devkit" checkout --detach "$SDK_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/ounce-devkit" rev-parse HEAD)" = "$SDK_COMMIT"
+          git clone https://github.com/ouncebrew/kaihen.git "$RUNNER_TEMP/kaihen-stock"
+          git -C "$RUNNER_TEMP/kaihen-stock" checkout --detach "$STOCK_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/kaihen-stock" rev-parse HEAD)" = "$STOCK_COMMIT"
+          python3 tests/restrict_stock_plugin_runtime.py "$RUNNER_TEMP/kaihen-stock/libkaihen/source/plugin_runtime.cpp"
+          git -C "$RUNNER_TEMP/kaihen-stock" diff --check
+          git -C "$RUNNER_TEMP/kaihen-stock" diff -- libkaihen/source/plugin_runtime.cpp
+          docker build --tag ounce-devkit:phase1 "$RUNNER_TEMP/ounce-devkit"
+
+      - name: Build only restricted plugin against stock runtime, offline
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/src" --volume "$RUNNER_TEMP/kaihen-stock:/stock" \
+            --workdir /src ounce-devkit:phase1 sh -ec '
+              make -C /stock/libkaihen DEVKITPRO=/opt/devkitpro
+              make -C /src/stream-module DEVKITPRO=/opt/devkitpro KAIHEN_DIR=/stock
+              /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm --defined-only /src/stream-module/build/OunceDVR.elf > /src/phase1-symbols.txt
+            '
+
+      - name: Verify linked service guards and no linked storage interfaces
+        run: |
+          set -euo pipefail
+          grep -E ' __wrap_smGetServiceOriginal$' phase1-symbols.txt
+          grep -E ' __wrap_smGetServiceWrapper$' phase1-symbols.txt
+          if grep -E ' (fsInitialize|fsExit|fs(Open|Mount|Storage|Fs|File|dev)[A-Za-z0-9_]*|henGetFilesystemRoot|henGetFilesystemProcess|fopen|freopen|fwrite|mkdir|unlink|rename|remove)$' phase1-symbols.txt; then
+            echo "ERROR: forbidden linked storage function"
+            exit 1
+          fi
+          if grep -E ' (socketInitialize|open_listen_socket|ctrl_thread_main|usb_audio_thread_main|s2_relay_start|pluginRuntimeInitializeWithService)$' phase1-symbols.txt; then
+            echo "ERROR: forbidden phase-1 linked service initialization"
+            exit 1
+          fi
+          echo "PASS: linked lookup guards present; specified storage and unwanted startup symbols absent"
+
+      - name: Stage plugin only and record provenance
+        run: |
+          set -euo pipefail
+          mkdir -p phase1-out/sdcard/kaihen/plugins release-out
+          cp stream-module/OunceDVR.nso phase1-out/sdcard/kaihen/plugins/OunceDVR-Phase1.nso
+          python3 tests/check_phase1_safety.py phase1-out/sdcard
+          cp docs/PHASE1_HARDWARE.md phase1-out/
+          cp phase1-symbols.txt phase1-out/
+          cp "$RUNNER_TEMP/kaihen-stock/libkaihen/LICENSE" phase1-out/KAIHEN-LIB-LICENSE.txt
+          {
+            echo "PHASE 1 PLUGIN-ONLY CANDIDATE; NO PHYSICAL VALIDATION"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Stock kaiHEN revision: $STOCK_COMMIT"
+            echo "SDK revision: $SDK_COMMIT"
+            docker image inspect --format '{{.Id}}' ounce-devkit:phase1
+            docker run --rm --network none ounce-devkit:phase1 dkp-pacman -Q
+          } > phase1-out/build-provenance.txt
+          git -C "$RUNNER_TEMP/kaihen-stock" diff -- libkaihen/source/plugin_runtime.cpp > phase1-out/restricted-runtime.patch
+          (cd phase1-out && find sdcard -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          (cd phase1-out && zip -rq ../release-out/OunceDVR-Phase1-HOME-USB.zip .)
+          (cd release-out && sha256sum OunceDVR-Phase1-HOME-USB.zip > OunceDVR-Phase1-HOME-USB.zip.sha256)
+
+      - name: Upload plugin-only validation artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: switch2-phase1-home-safety
+          path: release-out/
+          if-no-files-found: error

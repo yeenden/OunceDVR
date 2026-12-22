@@ -33,11 +33,6 @@ size_t __nx_heap_size = 0x4400000;
 void __appInit(void) {}
 void __appExit(void) {}
 
-#define S2_LOG_PATH     "sdmc:/OunceDVR/logs/plugin.log"
-#define S2_SETTINGS_PATH        "sdmc:/config/ouncedvr/config.ini"
-#define S2_SETTINGS_BACKUP_PATH "sdmc:/config/ouncedvr/config.ini.bak"
-#define S2_SETTINGS_PREV_PATH   "sdmc:/config/s2-streamer/config.ini"
-#define S2_SETTINGS_LEGACY_PATH "sdmc:/kaihen/config/s2_streamer.ini"
 #define S2_CTRL_PORT    9090u
 #define S2_STREAM_PORT  9091u
 #define S2_CAP_W        1920u
@@ -139,13 +134,12 @@ typedef struct {
 } S2RelaySettings;
 _Static_assert(sizeof(S2RelaySettings) == 16, "S2RelaySettings size");
 
-static Mutex g_log_mtx;
 static Mutex g_settings_mtx;
 static Mutex g_nifm_mtx;
 static atomic_bool   g_running          = true;
 static atomic_int    g_jpeg_quality     = 75;
 static atomic_bool   g_auto_quality     = true;
-static atomic_bool   g_mjpeg_720p       = false;
+static atomic_bool   g_mjpeg_720p       = true;
 static atomic_bool   g_usb_enabled      = true;
 static atomic_bool   g_usb_paused       = false;
 static atomic_bool   g_tcp_viewer_active = false;
@@ -157,8 +151,6 @@ static atomic_ullong g_h264_cfg_packed  = (1ULL << 32) | 14000000ULL; /* (cfg_ge
 static atomic_uint   g_wifi_stall_streak = 0u;
 static atomic_uint   g_wifi_mild_streak  = 0u;
 static atomic_ullong g_wifi_stepdown_ns  = 0ULL;
-static atomic_bool   g_settings_dirty    = false;
-static atomic_ullong g_settings_dirty_ns = 0ULL;
 static atomic_bool   g_settings_loaded   = false;
 static atomic_bool   g_scoop_audio_busy  = false;
 
@@ -208,89 +200,9 @@ static u32 s2_get_active_bitrate_mbps(void) {
     return mbps;
 }
 
-static void s2_load_settings_ini(void) {
-    mutexLock(&g_settings_mtx);
-    if (!atomic_load(&g_settings_dirty)) {
-        FILE* f = fopen(S2_SETTINGS_PATH, "r");
-        if (!f) f = fopen(S2_SETTINGS_BACKUP_PATH, "r");
-        if (!f) f = fopen(S2_SETTINGS_PREV_PATH, "r");
-        if (!f) f = fopen(S2_SETTINGS_LEGACY_PATH, "r");
-        if (f) {
-            char line[128];
-            while (fgets(line, sizeof(line), f)) {
-                if (atomic_load(&g_settings_dirty)) break;
-                int val = 0;
-                if (sscanf(line, "usb=%d", &val) == 1) {
-                    atomic_store(&g_usb_enabled, val != 0);
-                } else if (sscanf(line, "home_720p=%d", &val) == 1) {
-                    atomic_store(&g_mjpeg_720p, val != 0);
-                } else if (sscanf(line, "bitrate=%d", &val) == 1 && val >= 2 && val <= 100) {
-                    s2_set_bitrate_mbps((u32)val);
-                }
-            }
-            fclose(f);
-        }
-    }
-    atomic_store(&g_settings_loaded, true);
-    mutexUnlock(&g_settings_mtx);
-}
-
-static bool s2_save_settings_ini(void) {
-    bool ok = false;
-    mutexLock(&g_settings_mtx);
-    mkdir("sdmc:/config", 0777);
-    mkdir("sdmc:/config/ouncedvr", 0777);
-    const char* tmp_path = "sdmc:/config/ouncedvr/config.ini.tmp";
-    FILE* f = fopen(tmp_path, "wb");
-    if (f) {
-        u32 mbps = atomic_load(&g_h264_saved_mbps);
-        int written = fprintf(f, "usb=%d\nhome_720p=%d\nbitrate=%u\n",
-                atomic_load(&g_usb_enabled) ? 1 : 0,
-                atomic_load(&g_mjpeg_720p) ? 1 : 0,
-                mbps);
-        bool complete = written > 0 && fflush(f) == 0;
-        if (fclose(f) != 0) complete = false;
-        if (complete) {
-            ok = (rename(tmp_path, S2_SETTINGS_PATH) == 0);
-            // Some SD filesystem implementations refuse replacing a destination.
-            if (!ok) {
-                struct stat st;
-                if (stat(S2_SETTINGS_PATH, &st) == 0) {
-                    if (stat(S2_SETTINGS_BACKUP_PATH, &st) != 0 &&
-                        rename(S2_SETTINGS_PATH, S2_SETTINGS_BACKUP_PATH) == 0) {
-                        ok = (rename(tmp_path, S2_SETTINGS_PATH) == 0);
-                        if (!ok) (void)rename(S2_SETTINGS_BACKUP_PATH, S2_SETTINGS_PATH);
-                    }
-                }
-            }
-            if (ok) (void)remove(S2_SETTINGS_BACKUP_PATH);
-        }
-        if (!ok) remove(tmp_path);
-    }
-    mutexUnlock(&g_settings_mtx);
-    return ok;
-}
-
-static void s2_mark_settings_dirty(void) {
-    atomic_store(&g_settings_dirty_ns, armTicksToNs(armGetSystemTick()));
-    atomic_store(&g_settings_dirty, true);
-}
-
-static void s2_flush_settings_if_due(bool force) {
-    if (!atomic_load(&g_settings_dirty)) return;
-    if (!force) {
-        u64 now_ns   = armTicksToNs(armGetSystemTick());
-        u64 dirty_ns = atomic_load(&g_settings_dirty_ns);
-        if (now_ns >= dirty_ns && (now_ns - dirty_ns) < 1000000000ULL) {
-            return;
-        }
-    }
-    if (atomic_exchange(&g_settings_dirty, false)) {
-        if (!s2_save_settings_ini()) {
-            s2_mark_settings_dirty();
-        }
-    }
-}
+/* Phase 1 keeps settings in memory only. It never initializes a filesystem. */
+static void s2_mark_settings_dirty(void) {}
+static void s2_flush_settings_if_due(bool force) { (void)force; }
 
 static Result s2_scoop_try_open(S2AudioSession* sess) {
     bool expected = false;
@@ -387,20 +299,8 @@ static u8*         g_tmem_pool_buf = NULL;
 static Handle      g_tmem_work_h = INVALID_HANDLE;
 static Handle      g_tmem_pool_h = INVALID_HANDLE;
 
-static void poc_log(const char* fmt, ...) {
-    mutexLock(&g_log_mtx);
-    FILE* f = fopen(S2_LOG_PATH, "a");
-    if (f) {
-        va_list ap;
-        va_start(ap, fmt);
-        vfprintf(f, fmt, ap);
-        va_end(ap);
-        fputc('\n', f);
-        fflush(f);
-        fclose(f);
-    }
-    mutexUnlock(&g_log_mtx);
-}
+/* Phase 1 has no on-console persistent diagnostics. */
+static void poc_log(const char* fmt, ...) { (void)fmt; }
 
 static Result tipc_send(Handle h) {
     return svcSendSyncRequest(h);
@@ -645,7 +545,7 @@ static int open_listen_socket(u16 port, int backlog) {
 }
 
 // Local-only control server; binaries are installed manually from audited CI builds.
-static void ctrl_thread_main(void* arg) {
+static void __attribute__((unused)) ctrl_thread_main(void* arg) {
     (void)arg;
     while (atomic_load(&g_running)) {
         u32 bound_ip = s2_query_current_ip_cached();
@@ -1689,7 +1589,7 @@ static void s2_relay_work_main(void* arg) {
     }
 }
 
-static bool s2_relay_start(Handle control_sess) {
+static bool __attribute__((unused)) s2_relay_start(Handle control_sess) {
     memset(&g_relay, 0, sizeof(g_relay));
     g_relay.control_sess = control_sess;
     mutexInit(&g_relay.sess_mtx);
@@ -1723,7 +1623,7 @@ static bool s2_relay_start(Handle control_sess) {
     return true;
 }
 
-static void s2_relay_stop(void) {
+static void __attribute__((unused)) s2_relay_stop(void) {
     if (!g_relay.started) return;
     svcSignalEvent(g_relay.stop_write);
     threadWaitForExit(&g_relay.ctrl_thr);
@@ -2639,7 +2539,7 @@ static void stream_home_mjpeg(int client_fd, bool is_usb, u32 bound_ip) {
     mutexUnlock(&g_stream_session_mtx);
 }
 
-static void usb_audio_thread_main(void* arg) {
+static void __attribute__((unused)) usb_audio_thread_main(void* arg) {
     (void)arg;
     u8* pcm_buf = (u8*)aligned_alloc(0x1000, S2_USB_AUDIO_BUF_SZ);
     if (!pcm_buf) return;
@@ -2845,14 +2745,13 @@ static void usb_ctrl_thread_main(void* arg) {
 
                     if (pkt.magic == S2_USB_CMD_START) {
                         u32 flags = pkt.arg ? pkt.arg : (S2_USB_FLAG_VIDEO | S2_USB_FLAG_AUDIO);
-                        u32 new_gen = s2_usb_restart_session((flags & S2_USB_FLAG_VIDEO) != 0u,
-                                                             (flags & S2_USB_FLAG_AUDIO) != 0u);
+                        u32 new_gen = s2_usb_restart_session((flags & S2_USB_FLAG_VIDEO) != 0u, false);
                         poc_log("[USB] STRT flags=0x%x speed=%u gen=%u", flags, (u32)sp, new_gen);
                     } else if (pkt.magic == S2_USB_CMD_STOP) {
                         s2_usb_stop_session();
                         poc_log("[USB] STOP received");
                     } else if (pkt.magic == S2_USB_CMD_RES) {
-                        bool want_720 = (pkt.arg <= 720u);
+                        bool want_720 = true; /* Phase 1 resolution stays at 720p. */
                         mutexLock(&g_settings_mtx);
                         atomic_store(&g_mjpeg_720p, want_720);
                         s2_mark_settings_dirty();
@@ -3063,89 +2962,24 @@ static void __attribute__((unused)) audio_thread_main(void* arg) {
     free(pcm_buf);
 }
 
+/* Phase 1: USB video workers only. No socket initialization, listener,
+ * audio worker, game hooks or local IPC relay. */
 static void run_stream_server(void) {
-    // Raise main thread from NPDM default 0x3a (58) to unified video stream priority 0x30 (48)
-    // (003a KAC allowed range: [0x18..0x3f]; hierarchy: audio 0x2a > Ultrahand 0x2c > relay/sender 0x2e > ctrl/usb_ctrl/video 0x30).
-    Result prio_rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x30);
-    if (R_FAILED(prio_rc)) {
-        poc_log("[NET] svcSetThreadPriority(0x30) rc=0x%x", prio_rc);
-    }
-
-    static const SocketInitConfig kSockCfg = {
-        .tcp_tx_buf_size     = 0x40000,
-        .tcp_rx_buf_size     = 0x10000,
-        .tcp_tx_buf_max_size = 0x80000,
-        .tcp_rx_buf_max_size = 0x20000,
-        .udp_tx_buf_size     = 0x2400,
-        .udp_rx_buf_size     = 0xA500,
-        .sb_efficiency       = 2,
-        .num_bsd_sessions    = 4,
-        .bsd_service_type    = BsdServiceType_Auto,
-    };
-
-    Result src = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-    for (u32 attempt = 0; attempt < 30u && atomic_load(&g_running); attempt++) {
-        src = socketInitialize(&kSockCfg);
-        if (R_SUCCEEDED(src)) break;
-        poc_log("[NET] socketInitialize attempt %u rc=0x%x; retrying", attempt + 1u, src);
-        s2_sleep_ms(500u);
-    }
-    if (R_FAILED(src) || !atomic_load(&g_running)) {
-        if (R_SUCCEEDED(src)) socketExit();
-        poc_log("[NET] socketInitialize failed/aborted rc=0x%x", src);
-        return;
-    }
-
-    mutexLock(&g_nifm_mtx);
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
-        u32 ip = 0;
-        NifmInternetConnectionType conn_type = NifmInternetConnectionType_WiFi;
-        u32 wifi_str = 0;
-        NifmInternetConnectionStatus conn_st = NifmInternetConnectionStatus_ConnectingUnknown1;
-        bool is_eth = R_SUCCEEDED(nifmGetInternetConnectionStatus(&conn_type, &wifi_str, &conn_st)) &&
-                      (conn_type == NifmInternetConnectionType_Ethernet);
-        if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip))) {
-            poc_log("[NET] Switch 2 IP = %u.%u.%u.%u (%s; local control only :%u, USB media)",
-                    (ip >> 0) & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, (ip >> 24) & 0xff,
-                    is_eth ? "Ethernet" : "Wi-Fi",
-                    S2_CTRL_PORT);
-        }
-        nifmExit();
-    }
-    mutexUnlock(&g_nifm_mtx);
-
-    Thread ctrl_thr;
-    bool ctrl_started = s2_spawn_thread(&ctrl_thr, ctrl_thread_main, NULL, 0x10000, 0x30, -2);
-
-    Thread usb_ctrl_thr, usb_sess_thr, usb_aud_thr;
+    Thread usb_ctrl_thr, usb_sess_thr;
     bool usb_ctrl_started = s2_spawn_thread(&usb_ctrl_thr, usb_ctrl_thread_main, NULL, 0x8000, 0x30, -2);
     bool usb_sess_started = s2_spawn_thread(&usb_sess_thr, usb_session_thread_main, NULL, 0x10000, 0x30, -2);
-    bool usb_aud_started  = s2_spawn_thread(&usb_aud_thr, usb_audio_thread_main, NULL, 0x10000, 0x2a, -2);
-
-    /* USB worker threads provide all video/audio capture. The main thread
-     * waits for local control or runtime shutdown; no TCP media workers. */
-    while (atomic_load(&g_running)) {
-        s2_sleep_ms(100u);
-    }
-
+    if (!usb_ctrl_started || !usb_sess_started) atomic_store(&g_running, false);
+    while (atomic_load(&g_running)) s2_sleep_ms(100u);
     s2_usb_stop_session();
-    if (usb_aud_started)  { threadWaitForExit(&usb_aud_thr);  threadClose(&usb_aud_thr);  }
     if (usb_sess_started) { threadWaitForExit(&usb_sess_thr); threadClose(&usb_sess_thr); }
     if (usb_ctrl_started) { threadWaitForExit(&usb_ctrl_thr); threadClose(&usb_ctrl_thr); }
-    if (ctrl_started) {
-        threadWaitForExit(&ctrl_thr);
-        threadClose(&ctrl_thr);
-    }
-    socketExit();
 }
 
 int main(void) {
     Handle ready = INVALID_HANDLE;
-    Handle control_sess = INVALID_HANDLE;
-    Result rc = pluginRuntimeInitializeWithService(&ready, &control_sess);
+    Result rc = pluginRuntimeInitialize(&ready);
     if (R_FAILED(rc)) return (int)rc;
 
-    mutexInit(&g_log_mtx);
     mutexInit(&g_settings_mtx);
     mutexInit(&g_nifm_mtx);
     mutexInit(&g_srv_fd_mtx);
@@ -3157,57 +2991,13 @@ int main(void) {
     condvarInit(&g_nv12_cv);
     condvarInit(&g_nv12_read_done_cv);
 
-    /* Signal ready_event BEFORE any blocking FS/INI/TMEM work so bootstrap/PluginLauncher
-     * publishes "OunceDVR" in <5ms with zero risk of ReadyNs (5s) timeout. */
-    bool relay_ok = s2_relay_start(control_sess);
-    svcSignalEvent(ready);
-
-    // On cold console boot, wait up to 12s for qlaunch & Wi-Fi stack to settle.
-    // On hot-start/hot-restart (console already booted > 25s), skip the delay so
-    // OunceDVR comes back online immediately (< 0.5s).
-    const u64 uptime_ns = armTicksToNs(armGetSystemTick());
-    const bool hot_start = (uptime_ns >= 25000000000ULL);
-    if (!hot_start) {
-        s2_sleep_ms(12000u);
-    }
-
-    bool fs_inited  = false;
-    bool sd_mounted = false;
-    if (atomic_load(&g_running)) {
-        fs_inited = R_SUCCEEDED(fsInitialize());
-    }
-    if (fs_inited && atomic_load(&g_running)) {
-        sd_mounted = R_SUCCEEDED(fsdevMountSdmc());
-        if (sd_mounted) {
-            mkdir("sdmc:/kaihen", 0777);
-            mkdir("sdmc:/OunceDVR", 0777);
-            mkdir("sdmc:/OunceDVR/logs", 0777);
-            s2_load_settings_ini();
-        }
-    }
+    /* The restricted runtime closes the inherited filesystem root before
+     * returning. Publish no plugin service; use in-memory defaults only. */
     atomic_store(&g_settings_loaded, true);
-    if (sd_mounted && atomic_load(&g_running)) {
-        FILE* f = fopen(S2_LOG_PATH, "w");
-        if (f) {
-            fprintf(f, "[BOOT] s2-stream unified :9091 (Home MJPEG + Game H.264 IPC relay=%d, fs=%d, sd=%d, hot=%d)\n",
-                    relay_ok, fs_inited, sd_mounted, hot_start ? 1 : 0);
-            fflush(f);
-            fclose(f);
-        }
-        u64 pid = 0, tid = 0;
-        svcGetProcessId(&pid, POC_CUR_PROCESS_HANDLE);
-        svcGetInfo(&tid, InfoType_ProgramId, POC_CUR_PROCESS_HANDLE, 0);
-        poc_log("[POST-BOOT] pid=%lu prog_id=0x%016lx NEON=%d relay=%d hot=%d",
-                (unsigned long)pid, (unsigned long)tid, NV12_JPEG_USE_NEON, relay_ok, hot_start ? 1 : 0);
-        run_stream_server();
-    }
+    svcSignalEvent(ready);
+    if (armTicksToNs(armGetSystemTick()) < 25000000000ULL) s2_sleep_ms(12000u);
+    if (atomic_load(&g_running)) run_stream_server();
 
-    s2_relay_stop();
-    if (sd_mounted) {
-        s2_flush_settings_if_due(true);
-        fsdevUnmountAll();
-    }
-    if (fs_inited)  fsExit();
     pluginRuntimeExit();
     return 0;
 }

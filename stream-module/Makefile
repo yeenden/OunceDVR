@@ -23,11 +23,11 @@ ARCH    := $(SWITCH2_CPU) $(MTP_FLAG) -fPIE
 CFLAGS  := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -MMD -MP \
            -D__SWITCH__ -D__SWITCH2__ $(STDATOMIC_FIX) \
            -I$(KAIHEN_DIR)/libkaihen/include -I$(DEVKITPRO)/portlibs/switch2/include -I$(DEVKITPRO)/libounce/include -Isource
-LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections
+LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections,--wrap=smGetServiceOriginal,--wrap=smGetServiceWrapper,-Map=$(BUILD)/$(TARGET).map
 LIBS    := -L$(KAIHEN_DIR)/libkaihen/build -L$(DEVKITPRO)/portlibs/switch2/lib -L$(DEVKITPRO)/libounce/lib \
            -lkaihen_plugin -lounce_core
 
-OBJS := $(BUILD)/main.o
+OBJS := $(BUILD)/main.o $(BUILD)/storage_guard.o
 KAIHEN_PLUGIN_LIB := $(wildcard $(KAIHEN_DIR)/libkaihen/build/libkaihen_plugin.a)
 
 all: $(TARGET).nso
