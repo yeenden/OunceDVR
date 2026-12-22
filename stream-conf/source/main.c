@@ -539,7 +539,7 @@ static bool stop_streamer_plugin_via_ctrl(char* out_msg, size_t cap) {
                 if (n > 0 && strncmp(resp, "BYE", 3) == 0) {
                     ok = true;
                 } else {
-                    ok = true; /* QUIT delivered; plugin is shutting down */
+                    snprintf(out_msg, cap, "Plugin did not acknowledge shutdown");
                 }
             } else {
                 snprintf(out_msg, cap, "Failed to send QUIT to 127.0.0.1:%u", S2_CTRL_PORT);
@@ -718,8 +718,8 @@ static void render_ui_frame(u32* fb, u32 stride_px, const UiLayout* l,
 
         /* Subtle transport tag pill beside title */
         const char* tier_lbl = (cfg->bitrate_mbps <= 14u)
-                                   ? "Wi-Fi + USB"
-                                   : "Best on USB-C / Docked Ethernet";
+                                   ? "USB-C only"
+                                   : "USB-C only; LAN disabled";
         int tag_x = c.x + 32 + text_width("Game H.264 Bitrate", 2) + 20;
         int tag_w = text_width(tier_lbl, 1) + 24;
         int tag_y = c.y + 22;

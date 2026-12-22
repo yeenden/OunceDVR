@@ -20,7 +20,7 @@ endif
 KAIHEN_DIR ?= ../kaihen-patched
 
 ARCH    := $(SWITCH2_CPU) $(MTP_FLAG) -fPIE
-CFLAGS  := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+CFLAGS  := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -MMD -MP \
            -D__SWITCH__ -D__SWITCH2__ $(STDATOMIC_FIX) \
            -I$(KAIHEN_DIR)/libkaihen/include -I$(DEVKITPRO)/portlibs/switch2/include -I$(DEVKITPRO)/libounce/include -Isource
 LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections
@@ -35,7 +35,7 @@ all: $(TARGET).nso
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/%.o: source/%.c source/poc_tipc.h | $(BUILD)
+$(BUILD)/%.o: source/%.c | $(BUILD)
 	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
 
 $(BUILD)/$(TARGET).elf: $(OBJS) $(KAIHEN_PLUGIN_LIB)
@@ -49,5 +49,7 @@ host-check: source/poc_tipc.h
 
 clean:
 	rm -rf $(BUILD) $(TARGET).nso
+
+-include $(OBJS:.o=.d)
 
 .PHONY: all host-check clean

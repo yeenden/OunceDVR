@@ -1,19 +1,11 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+The hardware-validation branch is experimental. It is not a certification or a guarantee of safety.
 
-Security and memory-safety fixes are maintained for the latest `v1.0.x` release line on `main`.
+- The initial candidate disables external LAN capture and removes unauthenticated file updates and remote diagnostic retrieval from its source.
+- Do not install prebuilt upstream artifacts as part of this validation.
+- Do not forward ports or expose the device to untrusted connections.
+- Do not publish candidate binaries as stable before dependency review, CI and physical-device checks.
+- Report suspected vulnerabilities privately through GitHub security advisories if enabled. Do not post exploit payloads or private logs in public issues.
 
-| Version | Supported |
-| ------- | --------- |
-| `v1.0.x` | Yes |
-| `< v1.0` | No |
-
-## Reporting a Vulnerability
-
-If you discover a memory-safety issue, crash, or network/USB protocol vulnerability in `stream-module/`, `stream-conf/`, `client/`, or the subsdks:
-
-- Use GitHub's **Report a vulnerability** (Private Vulnerability Reporting) on this repository if enabled, or open a GitHub issue for non-sensitive crashes and bounds bugs.
-- Include the affected component, OunceDVR version, platform, and minimal reproduction steps.
-
-OunceDVR is strictly a local-network / USB-C screen and audio streaming tool for user-owned devices; ports `9090`–`9092` are intended for trusted local LAN use only.
+For a supported build, consult the specific release's test record and exact source revision.

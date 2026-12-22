@@ -1,0 +1,74 @@
+name: Build Switch 2 (hardware validation)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [hardware-validation]
+
+permissions:
+  contents: read
+
+jobs:
+  build-switch2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SDK_COMMIT: 707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b
+    steps:
+      - name: Checkout reviewed sources and pinned submodules
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Static safety regression checks
+        run: python3 tests/check_validation_safety.py
+
+      - name: Verify reviewed dependency revisions
+        run: |
+          set -euo pipefail
+          test "$(git -C kaihen-patched rev-parse HEAD)" = fab60ddb14cc29d56037f5c51b6d0ee1303f0772
+          test "$(git -C hbloader-patched rev-parse HEAD)" = 76187473d51aa4cdd57ed5d75b750c4ec0c27937
+
+      - name: Build official Switch 2 devkit image at reviewed revision
+        run: |
+          set -euo pipefail
+          git clone https://github.com/ouncebrew/ounce-devkit.git "$RUNNER_TEMP/ounce-devkit"
+          git -C "$RUNNER_TEMP/ounce-devkit" checkout --detach "$SDK_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/ounce-devkit" rev-parse HEAD)" = "$SDK_COMMIT"
+          docker build --tag ounce-devkit:validation "$RUNNER_TEMP/ounce-devkit"
+
+      - name: Compile Switch 2 components without network access
+        run: |
+          set -euo pipefail
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/src" --workdir /src \
+            ounce-devkit:validation make DEVKITPRO=/opt/devkitpro
+
+      - name: Verify output and record build provenance
+        run: |
+          set -euo pipefail
+          mkdir -p release-out
+          python3 tests/check_switch2_artifacts.py dist/sdcard
+          {
+            echo "HARDWARE VALIDATION CANDIDATE - NOT A STABLE RELEASE"
+            echo "Target firmware: 23.0.1; kaiHEN: 20261201.1"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "SDK repository revision: $SDK_COMMIT"
+            git submodule status --recursive
+            docker image inspect --format '{{.Id}}' ounce-devkit:validation
+            docker run --rm --network none ounce-devkit:validation dkp-pacman -Q
+          } > release-out/build-provenance.txt
+          cp release-out/build-provenance.txt dist/sdcard/
+          cp docs/HARDWARE_VALIDATION.md dist/sdcard/
+          (cd dist/sdcard && find . -type f -print0 | sort -z | xargs -0 sha256sum > ../SHA256SUMS)
+          (cd dist && zip -rq ../release-out/OunceDVR-Switch2-USB-VALIDATION.zip sdcard SHA256SUMS)
+          (cd release-out && sha256sum OunceDVR-Switch2-USB-VALIDATION.zip > OunceDVR-Switch2-USB-VALIDATION.zip.sha256)
+
+      - name: Upload candidate (no automatic public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: switch2-usb-hardware-validation
+          path: release-out/
+          if-no-files-found: error

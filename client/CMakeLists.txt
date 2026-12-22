@@ -185,9 +185,9 @@ endif()
 
 if(OUNCEDVR_USB_FOUND)
     target_compile_definitions(OunceDVR PRIVATE HAVE_LIBUSB=1)
-    message(STATUS "OunceDVR: Wi-Fi/LAN + USB-C (libusb-1.0 enabled)")
+    message(STATUS "OunceDVR: USB-C hardware validation (LAN disabled)")
 else()
-    message(STATUS "OunceDVR: Wi-Fi/LAN only (libusb-1.0 not found or disabled)")
+    message(FATAL_ERROR "libusb-1.0 is required for the USB-C hardware validation build.")
 endif()
 
 # --- Windows standalone DLL bundling into build/dist/ ---

@@ -935,6 +935,7 @@ static bool ffdec_open(FfDecoder* d, enum AVCodecID id) {
     d->ctx = avcodec_alloc_context3(codec);
     if (!d->ctx) return false;
     d->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    d->ctx->max_pixels = (int64_t)MAX_FRAME_DIM * MAX_FRAME_DIM;
     if (id == AV_CODEC_ID_H264) {
         d->ctx->thread_count = 4;
         d->ctx->thread_type  = FF_THREAD_SLICE;
@@ -2038,7 +2039,7 @@ static libusb_device_handle* usb_open_switch2(libusb_context* uctx, int* out_err
 static void usb_format_error_hint(int rc, char* out, size_t cap) {
     if (rc == LIBUSB_ERROR_ACCESS) {
         snprintf(out, cap,
-                 "USB permission denied (LIBUSB_ERROR_ACCESS). Linux: copy 99-ouncedvr.rules to "
+                 "USB permission denied (LIBUSB_ERROR_ACCESS). Linux: copy 70-ouncedvr.rules to "
                  "/etc/udev/rules.d/ then run: sudo udevadm control --reload-rules && sudo udevadm trigger");
     } else if (rc == LIBUSB_ERROR_NOT_SUPPORTED) {
         snprintf(out, cap,
@@ -2334,11 +2335,17 @@ static bool session_start(StreamSession* sess, AudioState* audio, FrameStore* st
                           int init_bitrate_mbps, bool init_home_720p,
                           bool push_br, bool push_res) {
     session_stop(sess, audio, store);
+    if (!usb_mode) {
+        framestore_set_status(store, CONN_ERROR, false,
+                              "LAN capture disabled",
+                              "Use USB-C for this hardware validation build.");
+        return false;
+    }
 #ifndef HAVE_LIBUSB
     if (usb_mode) {
         framestore_set_status(store, CONN_ERROR, true,
                               "OunceDVR USB - Not Supported",
-                              "This binary was compiled without libusb-1.0 support. Switch to Wi-Fi mode.");
+                              "This binary requires libusb-1.0 support.");
         return false;
     }
 #endif
@@ -2353,6 +2360,13 @@ static bool session_start(StreamSession* sess, AudioState* audio, FrameStore* st
 
     sess->ctrl.mtx          = SDL_CreateMutex();
     sess->ctrl.cv           = SDL_CreateCond();
+    if (!sess->ctrl.mtx || !sess->ctrl.cv) {
+        sess->active = true;
+        session_stop(sess, audio, store);
+        framestore_set_status(store, CONN_ERROR, true, "OunceDVR - Initialization failed",
+                              "Could not allocate stream synchronization objects.");
+        return false;
+    }
     snprintf(sess->ctrl.host, sizeof(sess->ctrl.host), "%.127s", sess->host);
     sess->ctrl.ctrl_port    = sess->ctrl_port;
     sess->ctrl.running      = &sess->running;
@@ -2394,6 +2408,12 @@ static bool session_start(StreamSession* sess, AudioState* audio, FrameStore* st
             ? SDL_CreateThread(ctrl_thread_fn, "s2_ctrl", &sess->ctrl) : NULL;
     }
     sess->active = true;
+    if (!sess->vthr) {
+        session_stop(sess, audio, store);
+        framestore_set_status(store, CONN_ERROR, true, "OunceDVR - Initialization failed",
+                              "Could not start the USB stream worker.");
+        return false;
+    }
     return true;
 }
 
@@ -2621,7 +2641,7 @@ static void config_save(const AppConfig* cfg) {
                      hud_s);
     bool wrote_ok = (n > 0) && (n < (int)sizeof(out)) &&
                     (SDL_RWwrite(rw, out, 1u, (size_t)n) == (size_t)n);
-    SDL_RWclose(rw);
+    if (SDL_RWclose(rw) != 0) wrote_ok = false;
     if (!wrote_ok) {
 #ifdef _WIN32
         wchar_t* wtmp = win_utf8_to_wide(tmp_path);
@@ -2640,10 +2660,7 @@ static void config_save(const AppConfig* cfg) {
         wchar_t* wdst = win_utf8_to_wide(path);
         if (wtmp && wdst) {
             if (!MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                (void)DeleteFileW(wdst);
-                if (!MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                    (void)DeleteFileW(wtmp);
-                }
+                (void)DeleteFileW(wtmp);
             }
         } else if (wtmp) {
             (void)DeleteFileW(wtmp);
@@ -3306,7 +3323,7 @@ static void gui_render_launcher(SDL_Renderer* ren, GuiState* g, const AppConfig*
 
     gui_draw_text_ex(ren, g, px, y, "OunceDVR", (SDL_Color){ 245, 245, 247, 255 }, 1.25f, pw);
     y += 22;
-    gui_draw_text_ex(ren, g, px, y, "USB-C & Wi-Fi / LAN Capture Client", (SDL_Color){ 152, 152, 160, 255 }, 1.0f, pw);
+    gui_draw_text_ex(ren, g, px, y, "USB-C capture - hardware validation", (SDL_Color){ 152, 152, 160, 255 }, 1.0f, pw);
     y += 24;
 
     /* Transport mode */
@@ -3332,7 +3349,7 @@ static void gui_render_launcher(SDL_Renderer* ren, GuiState* g, const AppConfig*
         textbox_focus(&g->ip_box, false, NULL);
         g->launcher_err[0] = '\0';
     }
-    if (gui_button(ren, g, btn_wifi, "Wi-Fi / LAN", !g->draft_usb_mode ? BTN_ACTIVE : BTN_DEFAULT, true, 1.0f)) {
+    if (gui_button(ren, g, btn_wifi, "LAN disabled", BTN_DEFAULT, false, 1.0f)) {
         if (g->draft_usb_mode && kBitratePresets[br_idx] > 14) {
             br_idx              = bitrate_nearest_idx(14);
             act->do_set_auto_br = true;
@@ -3345,7 +3362,7 @@ static void gui_render_launcher(SDL_Renderer* ren, GuiState* g, const AppConfig*
 
     /* Switch IP field */
     gui_draw_text_ex(ren, g, px, y,
-                     g->draft_usb_mode ? "SWITCH IP (used in Wi-Fi / LAN mode)" : "SWITCH IP ADDRESS",
+                     g->draft_usb_mode ? "LAN unavailable in validation build" : "SWITCH IP ADDRESS",
                      (SDL_Color){ 152, 152, 160, 255 }, 1.0f, pw);
     y += 18;
     SDL_Rect ip_rect = { px, y, pw, 32 };
@@ -3674,7 +3691,7 @@ static void gui_render_streaming_overlay(SDL_Renderer* ren, GuiState* g, const A
             textbox_focus(&g->ip_box, false, NULL);
             g->launcher_err[0] = '\0';
         }
-        if (gui_button(ren, g, r_wifi, "Wi-Fi / LAN", !g->draft_usb_mode ? BTN_ACTIVE : BTN_DEFAULT, true, 1.0f)) {
+        if (gui_button(ren, g, r_wifi, "LAN disabled", BTN_DEFAULT, false, 1.0f)) {
             g->draft_usb_mode = false;
             g->launcher_err[0] = '\0';
         }
@@ -3858,6 +3875,8 @@ int main(int argc, char** argv) {
     /* Load persisted user configuration first; CLI arguments override for this session */
     AppConfig cfg;
     config_load(&cfg);
+    cfg.usb_mode = true;
+    cfg.host[0] = '\0';
 
     bool cli_usb        = false;
     bool cli_host       = false;
@@ -3901,7 +3920,11 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    bool auto_connect = (cli_usb || cli_host);
+    if (cli_host) {
+        show_fatal_error(NULL, "LAN capture is disabled in this build. Use --usb.");
+        return 1;
+    }
+    bool auto_connect = cli_usb;
     if (cli_usb) {
         cfg.usb_mode = true;
     } else if (cli_host) {

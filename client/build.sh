@@ -22,9 +22,10 @@ USB_LIBS=""
 if $PKG --exists libusb-1.0; then
     USB_CFLAGS="-DHAVE_LIBUSB=1 $($PKG --cflags libusb-1.0)"
     USB_LIBS="$($PKG --libs libusb-1.0)"
-    echo "Building OunceDVR (Wi-Fi/LAN + USB-C)..."
+    echo "Building OunceDVR (USB-C validation)..."
 else
-    echo "Building OunceDVR (Wi-Fi/LAN only; install libusb-1.0 for USB-C)..."
+    echo "libusb-1.0 development package is required" >&2
+    exit 1
 fi
 
 # shellcheck disable=SC2086

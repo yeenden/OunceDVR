@@ -34,14 +34,10 @@ void __appInit(void) {}
 void __appExit(void) {}
 
 #define S2_LOG_PATH     "sdmc:/OunceDVR/logs/plugin.log"
-#define S2_NSO_PATH     "sdmc:/kaihen/plugins/OunceDVR.nso"
-#define S2_HBL_PATH     "sdmc:/kaihen/bin/game/main"
-#define S2_ATTACH_PATH  "sdmc:/kaihen/bin/attach/subsdk"
-#define S2_INI_PATH      "sdmc:/kaihen/config/kaihen.ini"
 #define S2_SETTINGS_PATH        "sdmc:/config/ouncedvr/config.ini"
+#define S2_SETTINGS_BACKUP_PATH "sdmc:/config/ouncedvr/config.ini.bak"
 #define S2_SETTINGS_PREV_PATH   "sdmc:/config/s2-streamer/config.ini"
 #define S2_SETTINGS_LEGACY_PATH "sdmc:/kaihen/config/s2_streamer.ini"
-#define S2_GAMELOG_PATH  "sdmc:/OunceDVR/logs/ounce-h264.log"
 #define S2_CTRL_PORT    9090u
 #define S2_STREAM_PORT  9091u
 #define S2_CAP_W        1920u
@@ -216,6 +212,7 @@ static void s2_load_settings_ini(void) {
     mutexLock(&g_settings_mtx);
     if (!atomic_load(&g_settings_dirty)) {
         FILE* f = fopen(S2_SETTINGS_PATH, "r");
+        if (!f) f = fopen(S2_SETTINGS_BACKUP_PATH, "r");
         if (!f) f = fopen(S2_SETTINGS_PREV_PATH, "r");
         if (!f) f = fopen(S2_SETTINGS_LEGACY_PATH, "r");
         if (f) {
@@ -238,7 +235,8 @@ static void s2_load_settings_ini(void) {
     mutexUnlock(&g_settings_mtx);
 }
 
-static void s2_save_settings_ini(void) {
+static bool s2_save_settings_ini(void) {
+    bool ok = false;
     mutexLock(&g_settings_mtx);
     mkdir("sdmc:/config", 0777);
     mkdir("sdmc:/config/ouncedvr", 0777);
@@ -246,16 +244,31 @@ static void s2_save_settings_ini(void) {
     FILE* f = fopen(tmp_path, "wb");
     if (f) {
         u32 mbps = atomic_load(&g_h264_saved_mbps);
-        fprintf(f, "usb=%d\nhome_720p=%d\nbitrate=%u\n",
+        int written = fprintf(f, "usb=%d\nhome_720p=%d\nbitrate=%u\n",
                 atomic_load(&g_usb_enabled) ? 1 : 0,
                 atomic_load(&g_mjpeg_720p) ? 1 : 0,
                 mbps);
-        fflush(f);
-        fclose(f);
-        remove(S2_SETTINGS_PATH);
-        rename(tmp_path, S2_SETTINGS_PATH);
+        bool complete = written > 0 && fflush(f) == 0;
+        if (fclose(f) != 0) complete = false;
+        if (complete) {
+            ok = (rename(tmp_path, S2_SETTINGS_PATH) == 0);
+            // Some SD filesystem implementations refuse replacing a destination.
+            if (!ok) {
+                struct stat st;
+                if (stat(S2_SETTINGS_PATH, &st) == 0) {
+                    if (stat(S2_SETTINGS_BACKUP_PATH, &st) != 0 &&
+                        rename(S2_SETTINGS_PATH, S2_SETTINGS_BACKUP_PATH) == 0) {
+                        ok = (rename(tmp_path, S2_SETTINGS_PATH) == 0);
+                        if (!ok) (void)rename(S2_SETTINGS_BACKUP_PATH, S2_SETTINGS_PATH);
+                    }
+                }
+            }
+            if (ok) (void)remove(S2_SETTINGS_BACKUP_PATH);
+        }
+        if (!ok) remove(tmp_path);
     }
     mutexUnlock(&g_settings_mtx);
+    return ok;
 }
 
 static void s2_mark_settings_dirty(void) {
@@ -273,7 +286,9 @@ static void s2_flush_settings_if_due(bool force) {
         }
     }
     if (atomic_exchange(&g_settings_dirty, false)) {
-        s2_save_settings_ini();
+        if (!s2_save_settings_ini()) {
+            s2_mark_settings_dirty();
+        }
     }
 }
 
@@ -606,106 +621,6 @@ static bool tcp_send_all(int fd, const void* buf, size_t len) {
     return true;
 }
 
-static bool tcp_recv_file_atomic(int fd, const char* dst_path, size_t expected_size, bool require_nso0) {
-    if (expected_size == 0 || expected_size > (8u * 1024u * 1024u) ||
-        (require_nso0 && expected_size < 4u)) {
-        const char* err = "ERR BAD_SIZE\n";
-        tcp_send_all(fd, err, strlen(err));
-        return false;
-    }
-    char tmp_path[256];
-    char bak_path[256];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
-    snprintf(bak_path, sizeof(bak_path), "%s.bak", dst_path);
-    FILE* f = fopen(tmp_path, "wb");
-    if (!f) {
-        const char* err = "ERR OPEN_TMP\n";
-        tcp_send_all(fd, err, strlen(err));
-        return false;
-    }
-    u8 chunk[4096];
-    u8 head4[4] = {0};
-    size_t got = 0;
-    while (got < expected_size && atomic_load(&g_running)) {
-        size_t want = expected_size - got;
-        if (want > sizeof(chunk)) want = sizeof(chunk);
-        ssize_t n = recv(fd, chunk, want, 0);
-        if (n <= 0) {
-            fclose(f);
-            remove(tmp_path);
-            if (atomic_load(&g_running)) {
-                const char* err = "ERR SHORT_RECV\n";
-                tcp_send_all(fd, err, strlen(err));
-            }
-            return false;
-        }
-        if (got < 4u) {
-            size_t take = 4u - got;
-            if ((size_t)n < take) take = (size_t)n;
-            memcpy(head4 + got, chunk, take);
-        }
-        if (fwrite(chunk, 1, (size_t)n, f) != (size_t)n) {
-            fclose(f);
-            remove(tmp_path);
-            const char* err = "ERR WRITE\n";
-            tcp_send_all(fd, err, strlen(err));
-            return false;
-        }
-        got += (size_t)n;
-    }
-    if (got < expected_size) {
-        fclose(f);
-        remove(tmp_path);
-        return false;
-    }
-    fflush(f);
-    fclose(f);
-    if (require_nso0 && memcmp(head4, "NSO0", 4) != 0) {
-        remove(tmp_path);
-        const char* err = "ERR BAD_MAGIC\n";
-        tcp_send_all(fd, err, strlen(err));
-        return false;
-    }
-    struct stat st;
-    bool had_dst = (stat(dst_path, &st) == 0);
-    if (had_dst) {
-        remove(bak_path);
-        if (rename(dst_path, bak_path) != 0) {
-            remove(tmp_path);
-            const char* err = "ERR BACKUP\n";
-            tcp_send_all(fd, err, strlen(err));
-            return false;
-        }
-    }
-    if (rename(tmp_path, dst_path) != 0) {
-        if (had_dst) {
-            rename(bak_path, dst_path);
-        }
-        remove(tmp_path);
-        const char* err = "ERR RENAME\n";
-        tcp_send_all(fd, err, strlen(err));
-        return false;
-    }
-    if (had_dst) {
-        remove(bak_path);
-    }
-    char ok[64];
-    snprintf(ok, sizeof(ok), "OK %zu\n", got);
-    tcp_send_all(fd, ok, strlen(ok));
-    poc_log("[CTRL] uploaded %zu bytes -> %s", got, dst_path);
-    return true;
-}
-
-static bool is_hex16(const char* s) {
-    if (!s || strlen(s) != 16) return false;
-    for (int i = 0; i < 16; i++) {
-        char c = s[i];
-        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-        if (!ok) return false;
-    }
-    return true;
-}
-
 // Helper: create, SO_REUSEADDR, bind, and listen on a TCP port (returns -1 on failure)
 static int open_listen_socket(u16 port, int backlog) {
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -716,7 +631,7 @@ static int open_listen_socket(u16 port, int backlog) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port        = htons(port);
 
     if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(srv, backlog) < 0) {
@@ -726,7 +641,7 @@ static int open_listen_socket(u16 port, int backlog) {
     return srv;
 }
 
-// Control & Hot-Update server on TCP :9090 (auto-rebinds after Switch 2 sleep/wake)
+// Local-only control server; binaries are installed manually from audited CI builds.
 static void ctrl_thread_main(void* arg) {
     (void)arg;
     while (atomic_load(&g_running)) {
@@ -739,7 +654,7 @@ static void ctrl_thread_main(void* arg) {
         mutexLock(&g_srv_fd_mtx);
         g_ctrl_srv_fd = srv;
         mutexUnlock(&g_srv_fd_mtx);
-        poc_log("[CTRL] listening on :%u (PING/GETLOG/PUTNSO/PUTSUBSDK/QUALITY/QUIT)", S2_CTRL_PORT);
+        poc_log("[CTRL] listening on loopback :%u (local control only)", S2_CTRL_PORT);
 
         int err_streak = 0;
         while (atomic_load(&g_running)) {
@@ -783,6 +698,7 @@ static void ctrl_thread_main(void* arg) {
             size_t pos = 0;
             bool line_too_long = false;
             bool line_timed_out = false;
+            bool line_complete = false;
             const u64 line_start_ns = armTicksToNs(armGetSystemTick());
             const u64 line_deadline_ns = 5000000000ULL;
             while (atomic_load(&g_running)) {
@@ -805,7 +721,8 @@ static void ctrl_thread_main(void* arg) {
                 ssize_t r = recv(cli, &ch, 1, 0);
                 if (r <= 0) break;
                 if (ch == '\r') continue;
-                if (ch == '\n') break;
+                if (ch == '\n') { line_complete = true; break; }
+                if (ch == '\0') break;
                 if (pos + 1 >= sizeof(line)) {
                     line_too_long = true;
                     break;
@@ -818,43 +735,10 @@ static void ctrl_thread_main(void* arg) {
                 tcp_send_all(cli, "ERR LINE_TOO_LONG\n", 18);
             } else if (line_timed_out) {
                 if (pos > 0) tcp_send_all(cli, "ERR TIMEOUT\n", 12);
+            } else if (!line_complete) {
+                if (pos > 0) tcp_send_all(cli, "ERR INCOMPLETE\n", 15);
             } else if (strcmp(line, "PING") == 0) {
                 tcp_send_all(cli, "PONG\n", 5);
-            } else if (strcmp(line, "GETLOG") == 0) {
-                char* log_copy = NULL;
-                size_t log_len = 0;
-                mutexLock(&g_log_mtx);
-                FILE* lf = fopen(S2_LOG_PATH, "rb");
-                if (lf) {
-                    fseek(lf, 0, SEEK_END);
-                    long fsz = ftell(lf);
-                    if (fsz > 0) {
-                        size_t cap = (fsz > 65536L) ? 65536u : (size_t)fsz;
-                        fseek(lf, (long)(fsz - (long)cap), SEEK_SET);
-                        log_copy = (char*)malloc(cap);
-                        if (log_copy) log_len = fread(log_copy, 1, cap, lf);
-                    }
-                    fclose(lf);
-                }
-                mutexUnlock(&g_log_mtx);
-                if (log_copy && log_len > 0) {
-                    tcp_send_all(cli, log_copy, log_len);
-                }
-                free(log_copy);
-            } else if (strcmp(line, "GETGAMELOG") == 0 || strcmp(line, "GETINI") == 0 || strcmp(line, "GETHBLLOG") == 0) {
-                const char* p = (strcmp(line, "GETGAMELOG") == 0) ? S2_GAMELOG_PATH :
-                                (strcmp(line, "GETHBLLOG") == 0) ? "sdmc:/OunceDVR/logs/hb-h264.log" : S2_INI_PATH;
-                FILE* gf = fopen(p, "rb");
-                if (gf) {
-                    char fbuf[4096];
-                    size_t n = 0;
-                    while ((n = fread(fbuf, 1, sizeof(fbuf), gf)) > 0) {
-                        if (!tcp_send_all(cli, fbuf, n)) break;
-                    }
-                    fclose(gf);
-                } else {
-                    tcp_send_all(cli, "NOT_FOUND\n", 10);
-                }
             } else if (strncmp(line, "RES ", 4) == 0) {
                 int r = atoi(line + 4);
                 bool want_720 = (r <= 720);
@@ -887,13 +771,6 @@ static void ctrl_thread_main(void* arg) {
                 const char* resp = want_usb ? "OK USB=1\n" : "OK USB=0\n";
                 tcp_send_all(cli, resp, strlen(resp));
                 poc_log("[CTRL] set USB=%d", want_usb ? 1 : 0);
-            } else if (strncmp(line, "PUTATTACH ", 10) == 0) {
-                unsigned long sz = strtoul(line + 10, NULL, 10);
-                mkdir("sdmc:/kaihen/bin", 0777);
-                mkdir("sdmc:/kaihen/bin/attach", 0777);
-                tcp_recv_file_atomic(cli, S2_ATTACH_PATH, (size_t)sz, true);
-            } else if (strcmp(line, "ENABLEATTACH") == 0) {
-                tcp_send_all(cli, "ERR DISABLED\n", 13);
             } else if (strncmp(line, "QUALITY ", 8) == 0) {
                 int q = atoi(line + 8);
                 if (q == 0) {
@@ -910,32 +787,6 @@ static void ctrl_thread_main(void* arg) {
                     tcp_send_all(cli, resp, strlen(resp));
                     poc_log("[CTRL] set fixed JPEG quality=%d", q);
                 }
-            } else if (strncmp(line, "PUTNSO ", 7) == 0) {
-                unsigned long sz = strtoul(line + 7, NULL, 10);
-                mkdir("sdmc:/kaihen/plugins", 0777);
-                tcp_recv_file_atomic(cli, S2_NSO_PATH, (size_t)sz, true);
-            } else if (strncmp(line, "PUTHBL ", 7) == 0) {
-                unsigned long sz = strtoul(line + 7, NULL, 10);
-                mkdir("sdmc:/kaihen/bin", 0777);
-                mkdir("sdmc:/kaihen/bin/game", 0777);
-                tcp_recv_file_atomic(cli, S2_HBL_PATH, (size_t)sz, true);
-            } else if (strncmp(line, "PUTSUBSDK ", 10) == 0) {
-                char tid[32] = {0};
-                unsigned long sz = 0;
-                if (sscanf(line + 10, "%31s %lu", tid, &sz) == 2 && is_hex16(tid)) {
-                    char dir1[128], dir2[160], dst[192];
-                    mkdir("sdmc:/kaihen/contents", 0777);
-                    snprintf(dir1, sizeof(dir1), "sdmc:/kaihen/contents/%s", tid);
-                    mkdir(dir1, 0777);
-                    snprintf(dir2, sizeof(dir2), "sdmc:/kaihen/contents/%s/exefs", tid);
-                    mkdir(dir2, 0777);
-                    snprintf(dst, sizeof(dst), "sdmc:/kaihen/contents/%s/exefs/subsdk9", tid);
-                    tcp_recv_file_atomic(cli, dst, (size_t)sz, true);
-                } else {
-                    tcp_send_all(cli, "ERR BAD_ARGS\n", 13);
-                }
-            } else if (strcmp(line, "PROBE0081") == 0) {
-                tcp_send_all(cli, "ERR DISABLED\n", 13);
             } else if (strcmp(line, "QUIT") == 0) {
                 tcp_send_all(cli, "BYE\n", 4);
                 s2_request_graceful_shutdown();
@@ -3299,7 +3150,7 @@ static void run_stream_server(void) {
         bool is_eth = R_SUCCEEDED(nifmGetInternetConnectionStatus(&conn_type, &wifi_str, &conn_st)) &&
                       (conn_type == NifmInternetConnectionType_Ethernet);
         if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip))) {
-            poc_log("[NET] Switch 2 IP = %u.%u.%u.%u (%s, ctrl :%u, stream :%u, audio :%u)",
+            poc_log("[NET] Switch 2 IP = %u.%u.%u.%u (%s; TCP loopback only, ctrl :%u, stream :%u, audio :%u)",
                     (ip >> 0) & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, (ip >> 24) & 0xff,
                     is_eth ? "Ethernet" : "Wi-Fi",
                     S2_CTRL_PORT, S2_STREAM_PORT, S2_AUDIO_PORT);

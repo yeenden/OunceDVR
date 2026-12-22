@@ -1,0 +1,7 @@
+# OunceDVR (USB-C High-Speed Bulk 1209:BEEB)
+# For systems with uaccess/active-seat ACL management. Other systems require a dedicated authorized group.
+# Install:
+#   sudo cp 70-ouncedvr.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="beeb", MODE="0660", TAG+="uaccess"
