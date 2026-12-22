@@ -9,8 +9,40 @@ permissions:
   contents: read
 
 jobs:
+  security-tests:
+    name: USB protocol and decoder sanitizer tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config ffmpeg libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libusb-1.0-0-dev
+      - name: Run source safety checks and malformed packet tests
+        env:
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          python3 tests/check_validation_safety.py
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie tests/test_protocol_validation.c -o "$RUNNER_TEMP/test-protocol"
+          "$RUNNER_TEMP/test-protocol"
+      - name: Exercise actual viewer decoder under sanitizers
+        env:
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=blue:s=32x32:r=1 -frames:v 1 -c:v mjpeg -threads 1 -f mjpeg "$RUNNER_TEMP/fixture.jpg"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=blue:s=32x32:r=1 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -f h264 "$RUNNER_TEMP/fixture.h264"
+          cc -std=c11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -DHAVE_LIBUSB=1 $(pkg-config --cflags sdl2 libavcodec libavutil libswscale libusb-1.0) tests/test_client_decoder.c $(pkg-config --libs sdl2 libavcodec libavutil libswscale libusb-1.0) -lm -o "$RUNNER_TEMP/test-decoder"
+          "$RUNNER_TEMP/test-decoder" "$RUNNER_TEMP/fixture.jpg" "$RUNNER_TEMP/fixture.h264"
+
   build-windows:
     name: Build Windows (x64)
+    needs: security-tests
     runs-on: windows-latest
     defaults:
       run:
@@ -44,6 +76,29 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
           cmake --build client/build
 
+      - name: Verify Windows DLL package provenance
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          DIST=client/build/dist
+          dlls=("$DIST"/*.dll)
+          (( ${#dlls[@]} > 0 ))
+          printf 'sha256\tfile\tpackage/version\n' > "$DIST/dll-provenance.tsv"
+          for dll in "${dlls[@]}"; do
+            name=${dll##*/}
+            original="/ucrt64/bin/$name"
+            test -f "$original"
+            cmp -s "$dll" "$original"
+            package=$(pacman -Qoq "$original")
+            version=$(pacman -Q "$package")
+            printf '%s\t%s\t%s\n' "$(sha256sum "$dll" | cut -d ' ' -f 1)" "$name" "$version" >> "$DIST/dll-provenance.tsv"
+          done
+          objdump -p "$DIST/OunceDVR.exe" > "$DIST/viewer-pe-imports.txt"
+          if grep -E '[[:space:]](connect|socket|getaddrinfo|WSAConnect|WSASocketA|WSASocketW)[[:space:]]*$' "$DIST/viewer-pe-imports.txt"; then
+            echo "Unexpected direct socket-connection import in USB-only viewer"
+            exit 1
+          fi
+
       - name: Package zip and provenance
         run: |
           mkdir -p release-out
@@ -65,6 +120,7 @@ jobs:
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
+    needs: security-tests
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -166,7 +222,7 @@ jobs:
           grep -qE "libusb-1\.0\.so.*=> .*/dist/lib/" /tmp/linux-ldd.txt
 
           # Include source-build fallback for distros with incompatible glibc or custom FFmpeg
-          cp client/OunceDVR.c client/viewer_font_atlas.h client/build.sh "$DIST/source/"
+          cp client/OunceDVR.c client/viewer_font_atlas.h client/protocol_validation.h client/build.sh "$DIST/source/"
           chmod 755 "$DIST/source/build.sh"
 
       - name: Package zip
@@ -186,6 +242,7 @@ jobs:
 
   build-macos:
     name: Build macOS (arm64)
+    needs: security-tests
     runs-on: macos-latest
     steps:
       - name: Checkout repository

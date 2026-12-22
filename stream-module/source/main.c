@@ -623,6 +623,9 @@ static bool tcp_send_all(int fd, const void* buf, size_t len) {
 
 // Helper: create, SO_REUSEADDR, bind, and listen on a TCP port (returns -1 on failure)
 static int open_listen_socket(u16 port, int backlog) {
+    /* Only the existing on-console configuration app's loopback control is
+     * needed. Never expose even loopback TCP video/audio listeners in USB validation. */
+    if (port != S2_CTRL_PORT) return -1;
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) return -1;
     int opt = 1;
@@ -739,54 +742,6 @@ static void ctrl_thread_main(void* arg) {
                 if (pos > 0) tcp_send_all(cli, "ERR INCOMPLETE\n", 15);
             } else if (strcmp(line, "PING") == 0) {
                 tcp_send_all(cli, "PONG\n", 5);
-            } else if (strncmp(line, "RES ", 4) == 0) {
-                int r = atoi(line + 4);
-                bool want_720 = (r <= 720);
-                mutexLock(&g_settings_mtx);
-                atomic_store(&g_mjpeg_720p, want_720);
-                s2_mark_settings_dirty();
-                mutexUnlock(&g_settings_mtx);
-                const char* resp = want_720 ? "OK RES=720\n" : "OK RES=1080\n";
-                tcp_send_all(cli, resp, strlen(resp));
-                poc_log("[CTRL] set Home tiles res=%s", want_720 ? "720p" : "1080p");
-            } else if (strncmp(line, "BITRATE ", 8) == 0) {
-                int mbps = atoi(line + 8);
-                if (mbps < 2)   mbps = 2;
-                if (mbps > 100) mbps = 100;
-                mutexLock(&g_settings_mtx);
-                s2_wifi_reset_stepdown();
-                s2_set_bitrate_mbps((u32)mbps);
-                s2_mark_settings_dirty();
-                mutexUnlock(&g_settings_mtx);
-                char resp[32];
-                snprintf(resp, sizeof(resp), "OK BITRATE=%d\n", mbps);
-                tcp_send_all(cli, resp, strlen(resp));
-                poc_log("[CTRL] set H264 bitrate=%d Mbps", mbps);
-            } else if (strncmp(line, "USB ", 4) == 0) {
-                bool want_usb = (atoi(line + 4) != 0);
-                mutexLock(&g_settings_mtx);
-                atomic_store(&g_usb_enabled, want_usb);
-                s2_mark_settings_dirty();
-                mutexUnlock(&g_settings_mtx);
-                const char* resp = want_usb ? "OK USB=1\n" : "OK USB=0\n";
-                tcp_send_all(cli, resp, strlen(resp));
-                poc_log("[CTRL] set USB=%d", want_usb ? 1 : 0);
-            } else if (strncmp(line, "QUALITY ", 8) == 0) {
-                int q = atoi(line + 8);
-                if (q == 0) {
-                    atomic_store(&g_auto_quality, true);
-                    tcp_send_all(cli, "OK Q=AUTO\n", 10);
-                    poc_log("[CTRL] enabled auto JPEG quality");
-                } else {
-                    if (q < 10) q = 10;
-                    if (q > 95) q = 95;
-                    atomic_store(&g_auto_quality, false);
-                    atomic_store(&g_jpeg_quality, q);
-                    char resp[32];
-                    snprintf(resp, sizeof(resp), "OK Q=%d\n", q);
-                    tcp_send_all(cli, resp, strlen(resp));
-                    poc_log("[CTRL] set fixed JPEG quality=%d", q);
-                }
             } else if (strcmp(line, "QUIT") == 0) {
                 tcp_send_all(cli, "BYE\n", 4);
                 s2_request_graceful_shutdown();
@@ -2927,7 +2882,7 @@ static void usb_ctrl_thread_main(void* arg) {
     free(rx_buf);
 }
 
-static void audio_thread_main(void* arg) {
+static void __attribute__((unused)) audio_thread_main(void* arg) {
     (void)arg;
     u8* pcm_buf = (u8*)malloc(sizeof(S2AudioPacketHeader) + 1920u * S2_AUDIO_FRAME_BYTES);
     if (!pcm_buf) {
@@ -3150,10 +3105,10 @@ static void run_stream_server(void) {
         bool is_eth = R_SUCCEEDED(nifmGetInternetConnectionStatus(&conn_type, &wifi_str, &conn_st)) &&
                       (conn_type == NifmInternetConnectionType_Ethernet);
         if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip))) {
-            poc_log("[NET] Switch 2 IP = %u.%u.%u.%u (%s; TCP loopback only, ctrl :%u, stream :%u, audio :%u)",
+            poc_log("[NET] Switch 2 IP = %u.%u.%u.%u (%s; local control only :%u, USB media)",
                     (ip >> 0) & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, (ip >> 24) & 0xff,
                     is_eth ? "Ethernet" : "Wi-Fi",
-                    S2_CTRL_PORT, S2_STREAM_PORT, S2_AUDIO_PORT);
+                    S2_CTRL_PORT);
         }
         nifmExit();
     }
@@ -3162,91 +3117,21 @@ static void run_stream_server(void) {
     Thread ctrl_thr;
     bool ctrl_started = s2_spawn_thread(&ctrl_thr, ctrl_thread_main, NULL, 0x10000, 0x30, -2);
 
-    Thread audio_thr;
-    bool audio_started = s2_spawn_thread(&audio_thr, audio_thread_main, NULL, 0x10000, 0x2a, -2);
-
     Thread usb_ctrl_thr, usb_sess_thr, usb_aud_thr;
     bool usb_ctrl_started = s2_spawn_thread(&usb_ctrl_thr, usb_ctrl_thread_main, NULL, 0x8000, 0x30, -2);
     bool usb_sess_started = s2_spawn_thread(&usb_sess_thr, usb_session_thread_main, NULL, 0x10000, 0x30, -2);
     bool usb_aud_started  = s2_spawn_thread(&usb_aud_thr, usb_audio_thread_main, NULL, 0x10000, 0x2a, -2);
 
+    /* USB worker threads provide all video/audio capture. The main thread
+     * waits for local control or runtime shutdown; no TCP media workers. */
     while (atomic_load(&g_running)) {
-        u32 bound_ip = s2_query_current_ip_cached();
-        int srv = open_listen_socket(S2_STREAM_PORT, 2);
-        if (srv < 0) {
-            s2_sleep_ms(1000u);
-            continue;
-        }
-        mutexLock(&g_srv_fd_mtx);
-        g_stream_srv_fd = srv;
-        mutexUnlock(&g_srv_fd_mtx);
-        poc_log("[STREAM] S2ST unified streamer (Home MJPEG + Game H.264 relay) listening on :%u", S2_STREAM_PORT);
-
-        int err_streak = 0;
-        while (atomic_load(&g_running)) {
-            bool rebind = false;
-            u32 new_ip = bound_ip;
-            int cli = s2_accept_with_ip_watch(srv, bound_ip, &rebind, &new_ip);
-            if (cli < 0) {
-                if (!atomic_load(&g_running)) break;
-                if (rebind) {
-                    poc_log("[STREAM] network changed (%u.%u.%u.%u); rebinding :%u",
-                            (new_ip >> 0) & 0xff, (new_ip >> 8) & 0xff,
-                            (new_ip >> 16) & 0xff, (new_ip >> 24) & 0xff, S2_STREAM_PORT);
-                    break;
-                }
-                err_streak++;
-                if (err_streak >= 5) {
-                    poc_log("[STREAM] accept() failed %d times (errno=%d); rebinding :%u", err_streak, errno, S2_STREAM_PORT);
-                    break;
-                }
-                s2_sleep_ms(100u);
-                continue;
-            }
-            err_streak = 0;
-
-            mutexLock(&g_srv_fd_mtx);
-            if (!atomic_load(&g_running)) {
-                close(cli);
-                mutexUnlock(&g_srv_fd_mtx);
-                break;
-            }
-            g_stream_cli_fd = cli;
-            mutexUnlock(&g_srv_fd_mtx);
-
-            int nodelay = 1;
-            setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            int sndbuf = s2_query_is_ethernet() ? 0x80000 : 0x40000;
-            setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-            struct timeval sndto = { .tv_sec = 5, .tv_usec = 0 };
-            setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));
-
-            stream_home_mjpeg(cli, false, bound_ip);
-            mutexLock(&g_srv_fd_mtx);
-            g_stream_cli_fd = -1;
-            close(cli);
-            mutexUnlock(&g_srv_fd_mtx);
-            if (bound_ip != 0u && s2_query_current_ip_cached() != bound_ip) {
-                poc_log("[STREAM] network changed during session; rebinding :%u", S2_STREAM_PORT);
-                break;
-            }
-        }
-
-        mutexLock(&g_srv_fd_mtx);
-        g_stream_srv_fd = -1;
-        close(srv);
-        mutexUnlock(&g_srv_fd_mtx);
-        s2_sleep_ms(1000u);
+        s2_sleep_ms(100u);
     }
 
     s2_usb_stop_session();
     if (usb_aud_started)  { threadWaitForExit(&usb_aud_thr);  threadClose(&usb_aud_thr);  }
     if (usb_sess_started) { threadWaitForExit(&usb_sess_thr); threadClose(&usb_sess_thr); }
     if (usb_ctrl_started) { threadWaitForExit(&usb_ctrl_thr); threadClose(&usb_ctrl_thr); }
-    if (audio_started) {
-        threadWaitForExit(&audio_thr);
-        threadClose(&audio_thr);
-    }
     if (ctrl_started) {
         threadWaitForExit(&ctrl_thr);
         threadClose(&ctrl_thr);

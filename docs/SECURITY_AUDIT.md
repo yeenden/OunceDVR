@@ -17,3 +17,12 @@ Baseline: yeenden/OunceDVR cdcbd7279b24c0d6332e60de159b1f08e0bc8834.
 ## Scope and limitations
 
 Static source inspection only. No original executable was executed. No active exploit, console network probe, physical hardware test or antivirus verdict was produced. No claim that malware has been ruled out. Dependency-version security review remains necessary; building from source is necessary but insufficient. A successful compile is not proof of hardware behavior.
+
+## Additional USB-only hardening (candidate, pending CI)
+
+- Remove the desktop TCP connection implementation and disable the native TCP audio/video listener startup; retain loopback-only PING/QUIT control.
+- Validate complete video and PCM packet headers and delta layouts before decoding, including geometry, lengths, record counts, and destination bounds.
+- Convert BGRA via padded scratch storage rather than writing directly into a canvas subregion; reset codecs at reconnection.
+- Gate desktop packaging on protocol and viewer decoder sanitizer tests. Synthetic packet tests do not establish exhaustive coverage, and linked package libraries are not individually sanitizer-instrumented.
+- Record each bundled Windows DLL's SHA-256 and installed MSYS2 package ownership after comparing bytes; record viewer PE imports and prohibit direct outbound socket connection imports. This does not establish absence of malware or vulnerabilities within dependencies, including transitive libraries.
+- Independent binary scanning, dependency vulnerability review, loader compatibility and physical USB testing are still required. No risk-free installation claim.

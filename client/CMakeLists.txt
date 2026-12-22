@@ -16,6 +16,7 @@ set(OUNCEDVR_OUTPUT_DIR "${CMAKE_BINARY_DIR}/dist")
 add_executable(OunceDVR
     OunceDVR.c
     viewer_font_atlas.h
+    protocol_validation.h
 )
 
 set_target_properties(OunceDVR PROPERTIES

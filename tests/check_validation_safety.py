@@ -15,4 +15,8 @@ assert "LAN capture disabled" in client and "if (!usb_mode)" in client
 assert 'd->ctx->max_pixels =' in client
 assert 'MODE="0660"' in (root / "client/70-ouncedvr.rules").read_text()
 assert "ffmpeg-master-latest" not in (root / ".github/workflows/build-client.yml").read_text()
+assert "if (port != S2_CTRL_PORT) return -1;" in plugin
+assert "s2_spawn_thread(&usb_aud_thr, usb_audio_thread_main" in plugin
+assert "s2_video_payload_valid(" in client
+assert "getaddrinfo(" not in client and "socket(" not in client.replace("closesocket(", "")
 print("PASS: targeted USB-only source safety checks")

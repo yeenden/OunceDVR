@@ -61,8 +61,10 @@ typedef int sock_t;
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 #include "viewer_font_atlas.h"
+#include "protocol_validation.h"
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mem.h>
 #include <libswscale/swscale.h>
 #ifdef HAVE_LIBUSB
 #if defined(__has_include)
@@ -86,8 +88,6 @@ typedef int sock_t;
 #include <stdlib.h>
 #include <string.h>
 
-#define S2_MAGIC            0x54533253u /* "S2ST" */
-#define SW2A_MAGIC          0x53573241u /* "SW2A" */
 #define S2_USB_VID          0x1209u
 #define S2_USB_PID          0xBEEBu
 #define S2_USB_EP_OUT       0x01u
@@ -96,12 +96,7 @@ typedef int sock_t;
 #define S2_USB_CMD_STOP     0x504F5453u /* "STOP" */
 #define S2_USB_CMD_RES      0x20534552u /* "RES " */
 #define S2_USB_CMD_BRAT     0x54415242u /* "BRAT" */
-#define CODEC_MJPEG         1u
-#define CODEC_H264          2u
-#define CODEC_DELTA_STRIP   3u
-#define CODEC_DELTA_TILE    4u
 
-#define MAX_FRAME_DIM       4096
 #define SWS_CACHE_SLOTS     4
 #define AUDIO_RING_CAP      131072u     /* ~682 ms of 48 kHz stereo s16le (safe for 8192 B BT/PipeWire callbacks) */
 #define AUDIO_BLOCK_BYTES   3840u       /* 20 ms (960 frames * 4 bytes) */
@@ -123,14 +118,6 @@ static int bitrate_nearest_idx(int mbps) {
     return best;
 }
 
-static uint16_t rd_u16le(const uint8_t* p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-
-static uint32_t rd_u32le(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 static void interruptible_sleep(SDL_atomic_t* running, int total_ms) {
     int elapsed = 0;
     while (elapsed < total_ms && SDL_AtomicGet(running) != 0) {
@@ -147,19 +134,6 @@ static void show_fatal_error(SDL_Window* win, const char* msg) {
 
 /* --- Networking Helpers --- */
 
-static bool set_sock_nonblocking(sock_t fd, bool nonblocking) {
-#ifdef _WIN32
-    u_long mode = nonblocking ? 1UL : 0UL;
-    return ioctlsocket(fd, FIONBIO, &mode) == 0;
-#else
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return false;
-    if (nonblocking) flags |= O_NONBLOCK;
-    else flags &= ~O_NONBLOCK;
-    return fcntl(fd, F_SETFL, flags) == 0;
-#endif
-}
-
 static void set_sock_timeouts_ms(sock_t fd, int timeout_ms) {
 #ifdef _WIN32
     DWORD tv = (DWORD)timeout_ms;
@@ -174,260 +148,11 @@ static void set_sock_timeouts_ms(sock_t fd, int timeout_ms) {
 #endif
 }
 
-static SDL_atomic_t g_dns_inflight;
-
-static bool dns_inflight_try_acquire(void) {
-    for (;;) {
-        int cur = SDL_AtomicGet(&g_dns_inflight);
-        if (cur >= 4) return false;
-        if (SDL_AtomicCAS(&g_dns_inflight, cur, cur + 1)) return true;
-    }
-}
-
-typedef struct {
-    SDL_mutex*       mtx;
-    SDL_cond*        cv;
-    char             host[128];
-    char             port_str[16];
-    struct addrinfo* res;
-    int              rc;
-    bool             done;
-    bool             abandoned;
-} AsyncResolveReq;
-
-static void async_resolve_free(AsyncResolveReq* req) {
-    if (!req) return;
-    if (req->res) freeaddrinfo(req->res);
-    if (req->cv)  SDL_DestroyCond(req->cv);
-    if (req->mtx) SDL_DestroyMutex(req->mtx);
-    free(req);
-}
-
-static int SDLCALL async_resolve_thread(void* varg) {
-    AsyncResolveReq* req = (AsyncResolveReq*)varg;
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    struct addrinfo* out = NULL;
-    int rc = getaddrinfo(req->host, req->port_str, &hints, &out);
-
-    SDL_LockMutex(req->mtx);
-    req->res  = out;
-    req->rc   = rc;
-    req->done = true;
-    bool destroy_now = req->abandoned;
-    SDL_CondSignal(req->cv);
-    SDL_UnlockMutex(req->mtx);
-
-    if (destroy_now) {
-        async_resolve_free(req);
-    }
-    SDL_AtomicAdd(&g_dns_inflight, -1);
-    return 0;
-}
-
-static struct addrinfo* resolve_host_interruptible(const char* host, const char* port_str, SDL_atomic_t* running) {
-    char clean_host[128];
-    size_t hlen = strlen(host);
-    if (hlen >= 3u && host[0] == '[' && host[hlen - 1u] == ']') {
-        size_t inner = hlen - 2u;
-        if (inner >= sizeof(clean_host)) inner = sizeof(clean_host) - 1u;
-        memcpy(clean_host, host + 1, inner);
-        clean_host[inner] = '\0';
-    } else {
-        snprintf(clean_host, sizeof(clean_host), "%.127s", host);
-    }
-
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags    = AI_NUMERICHOST;
-
-    /* Fast path: numeric IPv4/IPv6 literals never block on DNS/mDNS */
-    struct addrinfo* res = NULL;
-    if (getaddrinfo(clean_host, port_str, &hints, &res) == 0 && res) {
-        return res;
-    }
-    if (SDL_AtomicGet(running) == 0) return NULL;
-    if (!dns_inflight_try_acquire()) return NULL;
-
-    AsyncResolveReq* req = (AsyncResolveReq*)calloc(1u, sizeof(*req));
-    if (!req) {
-        SDL_AtomicAdd(&g_dns_inflight, -1);
-        return NULL;
-    }
-    req->mtx = SDL_CreateMutex();
-    req->cv  = SDL_CreateCond();
-    if (!req->mtx || !req->cv) {
-        async_resolve_free(req);
-        SDL_AtomicAdd(&g_dns_inflight, -1);
-        return NULL;
-    }
-    snprintf(req->host, sizeof(req->host), "%.127s", clean_host);
-    snprintf(req->port_str, sizeof(req->port_str), "%.15s", port_str);
-
-    SDL_Thread* thr = SDL_CreateThread(async_resolve_thread, "s2_dns", req);
-    if (!thr) {
-        async_resolve_free(req);
-        SDL_AtomicAdd(&g_dns_inflight, -1);
-        return NULL;
-    }
-    SDL_DetachThread(thr);
-
-    /* Wait up to 4000 ms in 100 ms slices so Disconnect/Quit is instant even on slow .local mDNS */
-    SDL_LockMutex(req->mtx);
-    for (int slice = 0; slice < 40 && !req->done && SDL_AtomicGet(running) != 0; slice++) {
-        SDL_CondWaitTimeout(req->cv, req->mtx, 100u);
-    }
-    if (req->done) {
-        res = (req->rc == 0) ? req->res : NULL;
-        if (res) req->res = NULL;
-        SDL_UnlockMutex(req->mtx);
-        async_resolve_free(req);
-        return res;
-    }
-    req->abandoned = true;
-    SDL_UnlockMutex(req->mtx);
-    return NULL;
-}
-
+/* Validation builds cannot establish a TCP connection, even if a future
+ * caller accidentally bypasses the session/CLI USB-only gates. */
 static sock_t open_tcp_client(const char* host, uint16_t port, int rcvbuf_bytes, SDL_atomic_t* running) {
-    if (!host || host[0] == '\0' || port == 0u) return INVALID_SOCK;
-    char port_str[16];
-    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
-
-    struct addrinfo* res = resolve_host_interruptible(host, port_str, running);
-    if (!res) return INVALID_SOCK;
-
-    sock_t connected_fd = INVALID_SOCK;
-    for (struct addrinfo* rp = res; rp != NULL && SDL_AtomicGet(running) != 0; rp = rp->ai_next) {
-        sock_t fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd == INVALID_SOCK) continue;
-#ifndef _WIN32
-        if (fd >= FD_SETSIZE) {
-            CLOSE_SOCK(fd);
-            continue;
-        }
-#endif
-        if (rcvbuf_bytes > 0) {
-            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvbuf_bytes, sizeof(rcvbuf_bytes));
-        }
-        if (!set_sock_nonblocking(fd, true)) {
-            CLOSE_SOCK(fd);
-            continue;
-        }
-
-#ifdef _WIN32
-        int rc = connect(fd, rp->ai_addr, (int)rp->ai_addrlen);
-#else
-        int rc = connect(fd, rp->ai_addr, (socklen_t)rp->ai_addrlen);
-#endif
-        bool ok = false;
-        if (rc == 0) {
-            ok = true;
-        } else {
-#ifdef _WIN32
-            int err = WSAGetLastError();
-            bool in_progress = (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS);
-#else
-            int err = errno;
-            bool in_progress = (err == EINPROGRESS || err == EWOULDBLOCK);
-#endif
-            if (in_progress) {
-                /* Wait up to 3000 ms in 150 ms slices so Disconnect/Quit is immediate */
-                for (int slice = 0; slice < 20 && SDL_AtomicGet(running) != 0; slice++) {
-                    fd_set wfds, efds;
-                    FD_ZERO(&wfds);
-                    FD_ZERO(&efds);
-                    FD_SET(fd, &wfds);
-                    FD_SET(fd, &efds);
-                    struct timeval tv = { .tv_sec = 0, .tv_usec = 150000 };
-#ifdef _WIN32
-                    int sr = select(0, NULL, &wfds, &efds, &tv);
-#else
-                    int sr = select(fd + 1, NULL, &wfds, &efds, &tv);
-#endif
-                    if (sr == 0) continue;
-                    if (sr < 0) {
-#ifdef _WIN32
-                        if (WSAGetLastError() == WSAEINTR) continue;
-#else
-                        if (errno == EINTR) continue;
-#endif
-                        break;
-                    }
-                    int so_err = 0;
-                    socklen_t so_len = (socklen_t)sizeof(so_err);
-                    if (FD_ISSET(fd, &wfds) && !FD_ISSET(fd, &efds) &&
-                        getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) == 0 && so_err == 0) {
-                        ok = true;
-                    }
-                    break;
-                }
-            }
-        }
-
-        if (ok) {
-            set_sock_nonblocking(fd, false);
-            set_sock_timeouts_ms(fd, 250);
-            int one = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
-            setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&one, sizeof(one));
-#ifdef _WIN32
-            {
-                struct tcp_keepalive ka;
-                ka.onoff             = 1;
-                ka.keepalivetime     = 5000;
-                ka.keepaliveinterval = 2000;
-                DWORD bytes_ret = 0;
-                (void)WSAIoctl(fd, SIO_KEEPALIVE_VALS, &ka, (DWORD)sizeof(ka),
-                               NULL, 0, &bytes_ret, NULL, NULL);
-            }
-#elif defined(__APPLE__)
-            {
-                int keepidle = 5, keepintvl = 2, keepcnt = 3;
-#ifdef TCP_KEEPALIVE
-                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepidle, sizeof(keepidle));
-#endif
-#ifdef TCP_KEEPINTVL
-                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
-#endif
-#ifdef TCP_KEEPCNT
-                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
-#endif
-                (void)keepidle;
-                (void)keepintvl;
-                (void)keepcnt;
-            }
-#else
-            {
-                int keepidle = 5, keepintvl = 2, keepcnt = 3;
-#ifdef TCP_KEEPIDLE
-                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
-#endif
-#ifdef TCP_KEEPINTVL
-                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
-#endif
-#ifdef TCP_KEEPCNT
-                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
-#endif
-                (void)keepidle;
-                (void)keepintvl;
-                (void)keepcnt;
-            }
-#endif
-            connected_fd = fd;
-            break;
-        }
-        CLOSE_SOCK(fd);
-    }
-
-    freeaddrinfo(res);
-    return connected_fd;
+    (void)host; (void)port; (void)rcvbuf_bytes; (void)running;
+    return INVALID_SOCK;
 }
 
 static bool recv_exact(sock_t fd, uint8_t* dst, size_t len, SDL_atomic_t* running,
@@ -907,6 +632,8 @@ typedef struct {
     AVFrame*        frm;
     SwsCacheSlot    sws_cache[SWS_CACHE_SLOTS];
     int             sws_next_evict;
+    uint8_t*        bgra_scratch;
+    size_t          bgra_scratch_cap;
     bool            need_idr;
 } FfDecoder;
 
@@ -922,6 +649,8 @@ static void ffdec_close(FfDecoder* d) {
         d->sws_cache[i].bt709_limited = false;
     }
     d->sws_next_evict = 0;
+    av_freep(&d->bgra_scratch);
+    d->bgra_scratch_cap = 0u;
     if (d->frm) { av_frame_free(&d->frm); }
     if (d->pkt) { av_packet_free(&d->pkt); }
     if (d->ctx) { avcodec_free_context(&d->ctx); }
@@ -984,9 +713,9 @@ static enum AVPixelFormat normalize_pix_fmt(enum AVPixelFormat fmt) {
     }
 }
 
-static bool ffdec_frame_to_bgra(FfDecoder* d, uint8_t* dst_bgra, int dst_stride, bool bt709_limited) {
+static bool ffdec_frame_to_bgra(FfDecoder* d, uint8_t* dst_bgra, int dst_stride, size_t dst_capacity, bool bt709_limited) {
     AVFrame* f = d->frm;
-    if (!f || f->width <= 0 || f->height <= 0) return false;
+    if (!f || !dst_bgra || !s2_bgra_span_valid(f->width, f->height, dst_stride, dst_capacity)) return false;
     enum AVPixelFormat norm_fmt = normalize_pix_fmt((enum AVPixelFormat)f->format);
 
     struct SwsContext* sws = NULL;
@@ -1031,9 +760,26 @@ static bool ffdec_frame_to_bgra(FfDecoder* d, uint8_t* dst_bgra, int dst_stride,
         d->sws_cache[slot_idx].bt709_limited = bt709_limited;
     }
 
-    uint8_t* dst_planes[4] = { dst_bgra, NULL, NULL, NULL };
-    int      dst_lines[4]  = { dst_stride, 0, 0, 0 };
-    sws_scale(sws, (const uint8_t* const*)f->data, f->linesize, 0, f->height, dst_planes, dst_lines);
+    /* Isolate converter writes from the shared canvas, especially at the
+     * right/bottom tile edges. Include alignment and trailing padding. */
+    size_t row_bytes = (size_t)f->width * 4u;
+    size_t scratch_stride = ((row_bytes + 63u) & ~(size_t)63u) + 64u;
+    size_t scratch_size = scratch_stride * ((size_t)f->height + 1u);
+    if (scratch_size > d->bgra_scratch_cap) {
+        uint8_t* next = av_malloc(scratch_size);
+        if (!next) return false;
+        av_freep(&d->bgra_scratch);
+        d->bgra_scratch = next;
+        d->bgra_scratch_cap = scratch_size;
+    }
+    uint8_t* dst_planes[4] = { d->bgra_scratch, NULL, NULL, NULL };
+    int dst_lines[4] = { (int)scratch_stride, 0, 0, 0 };
+    if (sws_scale(sws, (const uint8_t* const*)f->data, f->linesize, 0, f->height, dst_planes, dst_lines) != f->height)
+        return false;
+    for (int row = 0; row < f->height; ++row) {
+        memcpy(dst_bgra + (size_t)row * (size_t)dst_stride,
+               d->bgra_scratch + (size_t)row * scratch_stride, row_bytes);
+    }
     return true;
 }
 
@@ -1047,6 +793,11 @@ static bool ffdec_frame_copy_iyuv(const AVFrame* f, uint8_t** dst_buf, size_t* d
     enum AVPixelFormat norm_fmt = normalize_pix_fmt((enum AVPixelFormat)f->format);
     if (norm_fmt != AV_PIX_FMT_YUV420P) return false;
     if (!f->data[0] || !f->data[1] || !f->data[2]) return false;
+    for (int plane = 0; plane < 3; ++plane) {
+        int need = plane == 0 ? w : w / 2;
+        int pitch = f->linesize[plane];
+        if (pitch == INT_MIN || (pitch < 0 ? -pitch : pitch) < need) return false;
+    }
 
     int uv_w = w / 2;
     int uv_h = h / 2;
@@ -1250,9 +1001,8 @@ static int SDLCALL audio_thread_fn(void* varg) {
             /* No idle timeout waiting for the next SW2A header so silent menus don't churn :9092;
                cancel_gen wakes immediately if :9091 detects a half-open drop or hot-restart. */
             if (!recv_exact(fd, hdr, 8, a->running, 0, vgen_ptr, seen_vgen)) break;
-            uint32_t magic = rd_u32le(hdr);
-            uint32_t plen  = rd_u32le(hdr + 4);
-            if (magic != SW2A_MAGIC || plen == 0 || plen > 256u * 1024u) break;
+            uint32_t plen;
+            if (!s2_parse_audio_header(hdr, sizeof(hdr), &plen)) break;
             if (plen > pcm_cap) {
                 uint8_t* nb = (uint8_t*)realloc(pcm, plen);
                 if (!nb) break;
@@ -1300,6 +1050,8 @@ typedef struct {
 
 static void videodec_reset_session(VideoDecState* vs) {
     ffdec_close(&vs->h264);
+    ffdec_close(&vs->mjpg);
+    vs->mjpg_open_failed = false;
     vs->last_codec = 0;
     vs->codec_title_pending = false;
     vs->need_full_tile = true;
@@ -1316,6 +1068,10 @@ static void videodec_reset_session(VideoDecState* vs) {
 
 static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t flags, int w, int h,
                                     uint8_t* payload, uint32_t plen) {
+    if (!vs || !s2_video_payload_valid(codec, w, h, payload, plen)) {
+        fprintf(stderr, "[DEC] Malformed video packet rejected before decoding\n");
+        return false;
+    }
     char title[160];
     const char* set_title = NULL;
     const char* pfx = vs->mode_prefix ? vs->mode_prefix : "OunceDVR";
@@ -1412,7 +1168,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
             bool use_iyuv = ffdec_frame_copy_iyuv(vs->h264.frm, &vs->yuv_buf, &vs->yuv_cap);
             bool ok_frame = use_iyuv ||
                 (ensure_canvas(&vs->canvas, &vs->can_w, &vs->can_h, fw, fh) &&
-                 ffdec_frame_to_bgra(&vs->h264, vs->canvas, vs->can_w * 4, true));
+                 ffdec_frame_to_bgra(&vs->h264, vs->canvas, vs->can_w * 4, (size_t)vs->can_w * (size_t)vs->can_h * 4u, true));
             if (ok_frame) {
                 vs->frames++;
                 bool upd_stats = false;
@@ -1505,7 +1261,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
             avcodec_flush_buffers(vs->mjpg.ctx);
         } else if (avcodec_receive_frame(vs->mjpg.ctx, vs->mjpg.frm) == 0 &&
                    vs->mjpg.frm->width == vs->can_w && vs->mjpg.frm->height == vs->can_h &&
-                   ffdec_frame_to_bgra(&vs->mjpg, vs->canvas, vs->can_w * 4, false)) {
+                   ffdec_frame_to_bgra(&vs->mjpg, vs->canvas, vs->can_w * 4, (size_t)vs->can_w * (size_t)vs->can_h * 4u, false)) {
             vs->frames++;
             bool upd_stats = false;
             double fps = 0.0, mbps = 0.0;
@@ -1557,7 +1313,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
                     avcodec_flush_buffers(vs->mjpg.ctx);
                 } else if (avcodec_receive_frame(vs->mjpg.ctx, vs->mjpg.frm) == 0 &&
                            vs->mjpg.frm->width == vs->can_w && vs->mjpg.frm->height == h_px) {
-                    if (ffdec_frame_to_bgra(&vs->mjpg, vs->canvas + (size_t)y_px * (size_t)vs->can_w * 4u, vs->can_w * 4, false)) {
+                    if (ffdec_frame_to_bgra(&vs->mjpg, vs->canvas + (size_t)y_px * (size_t)vs->can_w * 4u, vs->can_w * 4, (size_t)(vs->can_h - y_px) * (size_t)vs->can_w * 4u, false)) {
                         drew = true;
                     }
                 }
@@ -1625,7 +1381,7 @@ static bool videodec_process_packet(VideoDecState* vs, uint16_t codec, uint16_t 
                     } else if (avcodec_receive_frame(vs->mjpg.ctx, vs->mjpg.frm) == 0 &&
                                vs->mjpg.frm->width == w_px && vs->mjpg.frm->height == h_px) {
                         uint8_t* dst_ptr = vs->canvas + ((size_t)y_px * (size_t)vs->can_w + (size_t)x_px) * 4u;
-                        if (ffdec_frame_to_bgra(&vs->mjpg, dst_ptr, vs->can_w * 4, false)) {
+                        if (ffdec_frame_to_bgra(&vs->mjpg, dst_ptr, vs->can_w * 4, (size_t)(vs->can_h - y_px) * (size_t)vs->can_w * 4u - (size_t)x_px * 4u, false)) {
                             drew = true;
                         }
                     }
@@ -1698,19 +1454,11 @@ static int SDLCALL video_thread_fn(void* varg) {
 
         while (SDL_AtomicGet(a->running) != 0) {
             if (!recv_exact(fd, hdr, 16, a->running, TCP_IDLE_TIMEOUT_MS, NULL, 0)) break;
-            uint32_t magic = rd_u32le(hdr + 0);
-            uint16_t codec = rd_u16le(hdr + 4);
-            uint16_t flags = rd_u16le(hdr + 6);
-            uint32_t plen  = rd_u32le(hdr + 8);
-            uint32_t wh    = rd_u32le(hdr + 12);
-            int w = (int)(wh >> 16);
-            int h = (int)(wh & 0xFFFFu);
-
-            if (magic != S2_MAGIC || codec < CODEC_MJPEG || codec > CODEC_DELTA_TILE ||
-                plen == 0 || plen > 4u * 1024u * 1024u ||
-                w <= 0 || h <= 0 || w > MAX_FRAME_DIM || h > MAX_FRAME_DIM) {
-                break;
-            }
+            S2CheckedVideoHeader header;
+            if (!s2_parse_video_header(hdr, sizeof(hdr), &header)) break;
+            uint16_t codec = header.codec, flags = header.flags;
+            uint32_t plen = header.plen;
+            int w = header.w, h = header.h;
             if (plen > pay_cap) {
                 uint8_t* np = (uint8_t*)realloc(payload, (size_t)plen + AV_INPUT_BUFFER_PADDING_SIZE);
                 if (!np) break;
@@ -1968,11 +1716,18 @@ static bool usb_read_exact(UsbReader* r, uint8_t* dst, size_t need) {
         int xfer = 0;
         /* 1000 ms timeout avoids 5x/sec WinUSB/macOS AbortPipe races on static/silent screens */
         int rc = libusb_bulk_transfer(r->dev, S2_USB_EP_IN, r->buf, (int)r->buf_cap, &xfer, 1000);
+        if (xfer < 0 || (size_t)xfer > r->buf_cap) {
+            r->io_error = true;
+            return false;
+        }
         if (rc == 0) {
             if (xfer > 0) {
                 r->pos = 0;
                 r->len = (size_t)xfer;
                 timeout_streak = 0;
+            } else if (++timeout_streak >= 10) {
+                r->timeout_disconnect = true;
+                return false;
             }
         } else if (rc == LIBUSB_ERROR_TIMEOUT) {
             if (xfer > 0) {
@@ -2190,24 +1945,21 @@ static int SDLCALL usb_thread_fn(void* varg) {
             uint32_t magic = rd_u32le(m4);
 
             if (magic == S2_MAGIC) {
-                uint8_t rest[12];
-                if (!usb_read_exact(&r, rest, 12)) break;
-                uint16_t codec     = rd_u16le(rest + 0);
-                uint16_t hdr_flags = rd_u16le(rest + 2);
-                uint32_t plen      = rd_u32le(rest + 4);
-                uint32_t wh        = rd_u32le(rest + 8);
-                int w = (int)(wh >> 16);
-                int h = (int)(wh & 0xFFFFu);
+                uint8_t wire[16];
+                memcpy(wire, m4, 4u);
+                if (!usb_read_exact(&r, wire + 4u, 12u)) break;
+                S2CheckedVideoHeader header;
+                if (!s2_parse_video_header(wire, sizeof(wire), &header)) {
+                    fprintf(stderr, "[USB] Invalid video header\n");
+                    break;
+                }
+                uint16_t codec = header.codec, hdr_flags = header.flags;
+                uint32_t plen = header.plen;
+                int w = header.w, h = header.h;
                 if (!logged_first_v) {
                     fprintf(stderr, "[USB] first S2ST: codec=%u flags=0x%x plen=%u %dx%d\n",
                             codec, hdr_flags, plen, w, h);
                     logged_first_v = true;
-                }
-                if (codec < CODEC_MJPEG || codec > CODEC_DELTA_TILE ||
-                    plen == 0 || plen > 4u * 1024u * 1024u ||
-                    w <= 0 || h <= 0 || w > MAX_FRAME_DIM || h > MAX_FRAME_DIM) {
-                    fprintf(stderr, "[USB] bad S2ST hdr: codec=%u plen=%u %dx%d\n", codec, plen, w, h);
-                    break;
                 }
                 uint32_t slot_idx = 0u;
                 if (!usb_vq_wait_slot(&vq, &slot_idx)) break;
@@ -2228,16 +1980,17 @@ static int SDLCALL usb_thread_fn(void* varg) {
                 slot->reset_session = false;
                 usb_vq_commit_slot(&vq);
             } else if (magic == SW2A_MAGIC) {
-                uint8_t len4[4];
-                if (!usb_read_exact(&r, len4, 4)) break;
-                uint32_t plen = rd_u32le(len4);
+                uint8_t wire[8];
+                memcpy(wire, m4, 4u);
+                if (!usb_read_exact(&r, wire + 4u, 4u)) break;
+                uint32_t plen;
+                if (!s2_parse_audio_header(wire, sizeof(wire), &plen)) {
+                    fprintf(stderr, "[USB] Invalid audio header\n");
+                    break;
+                }
                 if (!logged_first_a) {
                     fprintf(stderr, "[USB] first SW2A: plen=%u\n", plen);
                     logged_first_a = true;
-                }
-                if (plen == 0 || plen > 256u * 1024u) {
-                    fprintf(stderr, "[USB] bad SW2A plen=%u\n", plen);
-                    break;
                 }
                 if (plen > pcm_cap) {
                     uint8_t* nb = (uint8_t*)realloc(pcm, plen);
@@ -4816,9 +4569,7 @@ int main(int argc, char** argv) {
     SDL_DestroyWindow(win);
     SDL_Quit();
 #ifdef _WIN32
-    if (SDL_AtomicGet(&g_dns_inflight) == 0) {
-        WSACleanup();
-    }
+    WSACleanup();
 #endif
     return 0;
 }
