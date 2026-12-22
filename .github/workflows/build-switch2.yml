@@ -67,7 +67,7 @@ jobs:
           (cd release-out && sha256sum OunceDVR-Switch2-USB-VALIDATION.zip > OunceDVR-Switch2-USB-VALIDATION.zip.sha256)
 
       - name: Upload candidate (no automatic public release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: switch2-usb-hardware-validation
           path: release-out/

@@ -15,7 +15,7 @@ Native Nintendo Switch 2 game and system capture for personal use, based on [cal
 | Transport | USB-C only; external LAN listeners disabled |
 | Remote executable update mechanism | Removed from candidate source |
 | Remote diagnostics download | Removed from candidate source |
-| GitHub Actions native build | Drafted; not yet run |
+| GitHub Actions native build | [See CI results per commit](https://github.com/yeenden/OunceDVR/actions) |
 | Physical device validation | Pending |
 
 ## Changes in this fork
@@ -50,7 +50,8 @@ See [hardware validation](docs/HARDWARE_VALIDATION.md), [audit findings](docs/SE
 - [x] Initial source review of high-risk device and desktop paths.
 - [x] Draft removal of unauthenticated update and diagnostic endpoints.
 - [x] Draft USB-only candidate and CI.
-- [ ] Run native and PC builds in GitHub Actions.
+- [x] Trigger native and PC builds in GitHub Actions.
+- [ ] Verify all CI jobs pass for the same candidate commit.
 - [ ] Review dependencies and verify artifact contents.
 - [ ] Collect physical Switch 2 results; resolve failures.
 - [ ] Publish a hardware-validated release.
@@ -66,8 +67,8 @@ Massive thanks to [rushinzz](https://github.com/rushinzz) for his work on improv
 * **[libounce](https://github.com/ouncebrew/ounce-devkit)** (libounce contributors & libnx Authors, ISC License) - Switch 2 system service and kernel bindings (`libounce_core`).
 * **[devkitPro](https://devkitpro.org/)** - `devkitA64` toolchain and `elf2nso` / `switch-tools`.
 * **[SDL2](https://www.libsdl.org/)** (zlib License) - Cross-platform windowing, rendering, audio playback, and UI for `client/`.
-* **[FFmpeg](https://ffmpeg.org/)** (`libavcodec`, `libavutil`, `libswscale`; LGPLv2.1+ / GPL depending on build configuration) - H.264 & MJPEG video decoding and scaling in `client/`, with prebuilt Windows binaries from **[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)**.
-* **[libusb](https://libusb.info/)** (`libusb-1.0`, LGPLv2.1 License) - Optional USB-C capture transport in `client/`.
+* **[FFmpeg](https://ffmpeg.org/)** (`libavcodec`, `libavutil`, `libswscale`; LGPLv2.1+ / GPL depending on build configuration) - H.264 & MJPEG video decoding and scaling in `client/`, with Windows dependencies supplied by MSYS2 UCRT64.
+* **[libusb](https://libusb.info/)** (`libusb-1.0`, LGPLv2.1 License) - Required USB-C capture transport in `client/`.
 * **[SwitchBrew](https://switchbrew.org/)** - Horizon OS service documentation.
 
 ## License
