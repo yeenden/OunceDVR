@@ -9,7 +9,7 @@ Target specified by the owner: Nintendo Switch 2, firmware 23.0.1, kaiHEN 202612
 - Confirm exact installed kaiHEN/loader compatibility with the patched dependencies. Never mix boot components from different versions.
 - Prepare a verified backup of the original SD card and each replaced homebrew component. Confirm the known-good restore/reboot path separately. Do not flash or write NAND for the test.
 - Keep the test console offline; use a validated candidate build and a trusted PC/cable.
-- The artifact's SD layout is a staging output, not permission to overwrite every file. Resolve bootstrap placement before installation.
+- The artifact's SD layout is a staging output, not permission to overwrite every file. The acquisition-tool bootstrap is deliberately excluded from SD staging; do not change the acquisition tool. The archive still contains replacement loader components, so compatibility and restoration must be confirmed.
 
 ## Hardware checklist
 

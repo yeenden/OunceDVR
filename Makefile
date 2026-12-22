@@ -60,7 +60,7 @@ sdcard: kaihen hbloader plugin conf ounce-subsdk nx-subsdk
 	cp "$(KAIHEN_DIR)/hen/build/main" "$(DIST_SD)/kaihen/bin/hen/main"
 	cp "$(KAIHEN_DIR)/ro/build/main" "$(DIST_SD)/kaihen/bin/ro/main"
 	cp "$(KAIHEN_DIR)/attach/build/subsdk" "$(DIST_SD)/kaihen/bin/attach/subsdk"
-	cp "$(KAIHEN_DIR)/bootstrap/build/bootstrap.bin" "$(DIST_SD)/kaihen/bin/bootstrap.bin"
+	# bootstrap.bin is an acquisition-tool input, never an SD-card file.
 	cp "$(ROOT_DIR)/hbloader-patched/build/clean/main" "$(DIST_SD)/kaihen/bin/game/main"
 	cp "$(ROOT_DIR)/stream-module/OunceDVR.nso" "$(DIST_SD)/kaihen/plugins/OunceDVR.nso"
 	cp "$(ROOT_DIR)/ounce-subsdk/deploy/ouncedvr-Native_subsdk.nso" "$(DIST_SD)/kaihen/subsdks/ouncedvr-Native_subsdk.nso"

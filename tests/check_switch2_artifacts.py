@@ -13,8 +13,7 @@ for rel in nso:
     p = root / rel
     assert p.is_file() and p.stat().st_size >= 0x100, f"Missing/truncated {rel}"
     assert p.read_bytes()[:4] == b"NSO0", f"Unexpected NSO magic: {rel}"
-p = root / "kaihen/bin/bootstrap.bin"
-assert p.is_file() and p.stat().st_size > 0, "Missing bootstrap"
+assert not list(root.rglob("bootstrap.bin")), "Acquisition-tool bootstrap must not appear in the SD-card staging layout"
 p = root / "switch/OunceDVR/OunceDVR.nro"
 assert p.is_file() and p.stat().st_size >= 0x80, "Missing/truncated configuration application"
 assert p.read_bytes()[0x10:0x14] in (b"OUN0", b"NRO0"), "Unexpected NRO magic"
