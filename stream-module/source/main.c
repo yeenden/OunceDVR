@@ -1075,11 +1075,6 @@ static void s2_relay_ctrl_main(void* arg) {
             }
             mutexUnlock(&r->sess_mtx);
             if (R_SUCCEEDED(reply_rc)) svcSignalEvent(r->wake_write);
-        } else if (valid && hipc.meta.type == CmifCommandType_Request &&
-                   inh->command_id == HEN_PLUGIN_CONTROL_REQUEST_EXIT) {
-            poc_log("[RELAY] HEN requested graceful exit (hot-stop/restart)");
-            s2_request_graceful_shutdown();
-            reply_rc = 0;
         }
 
         if (R_SUCCEEDED(reply_rc) && client != INVALID_HANDLE) {
