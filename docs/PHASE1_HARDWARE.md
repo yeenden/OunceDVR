@@ -1,11 +1,11 @@
 # Phase 1: limited HOME-menu USB capture (NOT a stable release)
 
-Target: existing kaiHEN 20261201.1, firmware 23.0.1. No patched boot or game-loader binaries are in this candidate. The original approved Windows client a3214046 is compatible with the USB protocol; its normal GUI startup was tested in a fresh Windows runner (run 51087258203). Independent dependency review remains incomplete.
+Target: existing kaiHEN 20261201 (identified by the HEN binary matching the official 20261201 release), firmware 23.0.1. The bundled CivSwitchFS distribution and generated packaging files need their own provenance check. No patched boot or game-loader binaries are in this candidate. The original approved Windows client a3214046 is compatible with the USB protocol; its normal GUI startup was tested in a fresh Windows runner (run 51087258203). Independent dependency review remains incomplete.
 
 ## Safety scope
 
 - Package only `kaihen/plugins/OunceDVR-Phase1.nso`; no config NRO, injected game modules, RO, HEN, game loader, attach or bootstrap.
-- Compile against the stock kaiHEN 20261201.1 release source revision 605b6ba6066fb38fa6f451a872113ab4632a59fc.
+- Compile against the stock kaiHEN 20261201 release source revision 75a072bef5a611182dba22a8612d200f64edc55f.
 - Privately link a restricted plugin runtime: discard the inherited FS root clone, fail startup if closing it fails, and never install an FS override.
 - Link service lookup wrappers permitting only exact fixed-width USB device and video capture service names. Reject all other direct service lookups. Do not initialize the FS, create files, persist configuration, or write persistent diagnostics.
 - No TCP listener, LAN media, local commands or relay service starts; no audio, no in-game H.264. Start HOME USB video at 720p only. Settings are volatile. Disconnecting the cable or stopping capture stops the USB session.

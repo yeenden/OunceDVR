@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 40
     env:
       SDK_COMMIT: 707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b
-      STOCK_COMMIT: 605b6ba6066fb38fa6f451a872113ab4632a59fc
+      STOCK_COMMIT: 75a072bef5a611182dba22a8612d200f64edc55f
     steps:
       - name: Checkout phase 1 sources (no patched loader submodules)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
