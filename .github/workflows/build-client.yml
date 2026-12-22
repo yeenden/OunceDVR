@@ -179,12 +179,22 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $env:SDL_VIDEODRIVER = 'dummy'
           $env:SDL_AUDIODRIVER = 'dummy'
-          Push-Location 'client/build/runtime-test'
-          try {
-            & .\test-client-decoder.exe .\fixture.jpg .\fixture.h264
-            if ($LASTEXITCODE -ne 0) { throw "Packaged Windows decoder smoke test failed: $LASTEXITCODE" }
-          } finally {
-            Pop-Location
+          # Start-Process exposes the actual process exit code even if PowerShell
+          # has not populated LASTEXITCODE for a directly invoked executable.
+          $testDir = (Resolve-Path 'client/build/runtime-test').Path
+          $stdout = Join-Path $env:RUNNER_TEMP 'decoder-test-stdout.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'decoder-test-stderr.txt'
+          $process = Start-Process -FilePath (Join-Path $testDir 'test-client-decoder.exe') `
+            -ArgumentList @('fixture.jpg','fixture.h264') -WorkingDirectory $testDir `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+          $process.WaitForExit()
+          Get-Content $stdout
+          Get-Content $stderr
+          $exitCode = $process.ExitCode
+          Write-Host "Decoder test process exit code: $exitCode"
+          if ($null -eq $exitCode -or $exitCode -ne 0) { throw "Packaged Windows decoder smoke test failed: $exitCode" }
+          if (-not (Select-String -Path $stdout -SimpleMatch 'PASS: actual decoder path' -Quiet)) {
+            throw 'Decoder test did not emit its expected success marker.'
           }
           'PASS: Windows decoder test with only bundled DLLs and system PATH; no console connected.' | Set-Content 'client/build/dist/windows-runtime-test.txt'
 
