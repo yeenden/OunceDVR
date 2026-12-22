@@ -223,7 +223,15 @@ foreach(_d IN LISTS _dirs)
 endforeach()
 list(REMOVE_DUPLICATES _existing_dirs)
 
+# sdl2-compat loads SDL3 at runtime; it does not appear in the PE import table.
+# On UCRT64 the companion DLL is supplied alongside the compiler.
+set(_dynamic_libs \"\")
+if(EXISTS \"${_cc_dir}/SDL3.dll\")
+    list(APPEND _dynamic_libs \"${_cc_dir}/SDL3.dll\")
+endif()
+
 file(GET_RUNTIME_DEPENDENCIES
+    LIBRARIES \${_dynamic_libs}
     EXECUTABLES \"\${_exe}\"
     RESOLVED_DEPENDENCIES_VAR _resolved
     UNRESOLVED_DEPENDENCIES_VAR _unresolved
@@ -238,6 +246,9 @@ file(GET_RUNTIME_DEPENDENCIES
         \".*[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ww][Ii][Nn][Ss][Xx][Ss]/.*\"
 )
 
+# Include the dynamically loaded root itself as well as its dependencies.
+list(APPEND _resolved \${_dynamic_libs})
+list(REMOVE_DUPLICATES _resolved)
 set(_copied 0)
 foreach(_dll IN LISTS _resolved)
     get_filename_component(_name \"\${_dll}\" NAME)

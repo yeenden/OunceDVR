@@ -64,6 +64,7 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-libusb
             mingw-w64-ucrt-x86_64-ffmpeg
             curl
@@ -84,6 +85,8 @@ jobs:
           command -v cmp
           command -v objdump
           DIST=client/build/dist
+          # SDL2 compatibility dynamically loads SDL3; static dependency walking alone misses it.
+          test -f "$DIST/SDL3.dll"
           dlls=("$DIST"/*.dll)
           (( ${#dlls[@]} > 0 ))
           printf 'sha256\tfile\tpackage/version\n' > "$DIST/dll-provenance.tsv"
@@ -107,6 +110,83 @@ jobs:
             echo "Unexpected direct socket-connection import in USB-only viewer"
             exit 1
           fi
+
+      - name: Scan packaged binaries with Microsoft Defender if available
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = (Resolve-Path 'client/build/dist').Path
+          $report = Join-Path $dist 'antivirus-status.txt'
+          try {
+            $status = Get-MpComputerStatus -ErrorAction Stop
+          } catch {
+            'NOT RUN: Defender status is unavailable on this runner.' | Set-Content $report
+            Write-Host '::warning::Defender unavailable; independent malware scan remains required.'
+            exit 0
+          }
+          if (-not $status.AntivirusEnabled -or -not $status.AMServiceEnabled) {
+            'NOT RUN: Defender antivirus or its service is disabled on this runner.' | Set-Content $report
+            Write-Host '::warning::Defender is disabled; independent malware scan remains required.'
+            exit 0
+          }
+          if ($null -eq $status.AntivirusSignatureAge -or $status.AntivirusSignatureAge -gt 2) {
+            'NOT RUN: Defender signatures are stale or freshness is unknown.' | Set-Content $report
+            Write-Host '::warning::Defender intelligence is not current; independent malware scan remains required.'
+            exit 0
+          }
+          $platform = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
+          $mp = Get-ChildItem -Path $platform -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'MpCmdRun.exe' } |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $mp) { $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe' }
+          if (-not (Test-Path $mp)) {
+            'NOT RUN: Defender command-line scanner not found.' | Set-Content $report
+            Write-Host '::warning::Defender scanner missing; independent malware scan remains required.'
+            exit 0
+          }
+          $scanlog = Join-Path $env:RUNNER_TEMP 'ouncedvr-defender-output.txt'
+          # Custom scan with remediation disabled: no excluded files, no silent removal.
+          & $mp -Scan -ScanType 3 -File $dist -DisableRemediation 2>&1 | Tee-Object -FilePath $scanlog
+          $scanCode = $LASTEXITCODE
+          @(
+            "Defender exit code: $scanCode",
+            "Engine: $($status.AMEngineVersion)",
+            "Signature: $($status.AntivirusSignatureVersion)",
+            "Signature age (days): $($status.AntivirusSignatureAge)",
+            'A completed scan is not proof of malware absence.'
+          ) | Set-Content $report
+          Copy-Item $scanlog (Join-Path $dist 'antivirus-output.txt')
+          if ($scanCode -ne 0) { throw 'Defender detected a threat or encountered a scanning error; do not distribute.' }
+
+      - name: Prepare isolated Windows decoder smoke test
+        run: |
+          set -euo pipefail
+          TESTDIR=client/build/runtime-test
+          mkdir -p "$TESTDIR"
+          cp client/build/dist/*.dll "$TESTDIR/"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=blue:s=32x32:r=1 -frames:v 1 -c:v mjpeg -threads 1 -f mjpeg "$TESTDIR/fixture.jpg"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=blue:s=32x32:r=1 -frames:v 1 -c:v libx264 -preset ultrafast -tune zerolatency -f h264 "$TESTDIR/fixture.h264"
+          # Same viewer translation unit; test binary is not shipped.
+          gcc -std=c11 -Wall -Wextra -O2 -DHAVE_LIBUSB=1 $(pkg-config --cflags sdl2 libavcodec libavutil libswscale libusb-1.0) tests/test_client_decoder.c $(pkg-config --libs sdl2 libavcodec libavutil libswscale libusb-1.0) -lws2_32 -lm -o "$TESTDIR/test-client-decoder.exe"
+
+      - name: Test packaged decoding without MSYS2 on PATH
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:SDL_VIDEODRIVER = 'dummy'
+          $env:SDL_AUDIODRIVER = 'dummy'
+          Push-Location 'client/build/runtime-test'
+          try {
+            & .\test-client-decoder.exe .\fixture.jpg .\fixture.h264
+            if ($LASTEXITCODE -ne 0) { throw "Packaged Windows decoder smoke test failed: $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          'PASS: Windows decoder test with only bundled DLLs and system PATH; no console connected.' | Set-Content 'client/build/dist/windows-runtime-test.txt'
 
       - name: Package zip and provenance
         run: |
