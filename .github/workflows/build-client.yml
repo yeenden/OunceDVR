@@ -67,6 +67,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libusb
             mingw-w64-ucrt-x86_64-ffmpeg
             curl
+            diffutils
             unzip
             zip
 
@@ -80,6 +81,8 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          command -v cmp
+          command -v objdump
           DIST=client/build/dist
           dlls=("$DIST"/*.dll)
           (( ${#dlls[@]} > 0 ))
@@ -87,8 +90,14 @@ jobs:
           for dll in "${dlls[@]}"; do
             name=${dll##*/}
             original="/ucrt64/bin/$name"
-            test -f "$original"
-            cmp -s "$dll" "$original"
+            if [[ ! -f "$original" ]]; then
+              echo "::error::Missing installed source for $name"
+              exit 1
+            fi
+            if ! cmp -s "$dll" "$original"; then
+              echo "::error::DLL byte comparison failed for $name"
+              exit 1
+            fi
             package=$(pacman -Qoq "$original")
             version=$(pacman -Q "$package")
             printf '%s\t%s\t%s\n' "$(sha256sum "$dll" | cut -d ' ' -f 1)" "$name" "$version" >> "$DIST/dll-provenance.tsv"
